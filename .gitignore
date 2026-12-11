@@ -1,0 +1,4 @@
+# Pebble build output
+build/
+*.pbw
+node_modules/

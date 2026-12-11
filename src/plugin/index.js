@@ -752,8 +752,8 @@ async function handleCreate(rawArgs, respond) {
 // The rules for sending them, all in sendEach:
 // - Oldest first: pending reminders by first attempt, not-added reminders in the order they were added.
 // - Never twice. checkDuplicate (look for the task in Vikunja before creating it) turns on once a
-//   create request may have reached Vikunja (see pendingOutcome), and, for pending reminders, is
-//   stored just before each create request in case the call ends mid-request. Once on it stays on,
+//   create request may have reached Vikunja (see pendingOutcome), and is stored just before each
+//   create request in case the call ends mid-request. Once on it stays on,
 //   except: a not-added reminder from another address is sent without the check, and a pending
 //   reminder that moves to "not added" after a refusal keeps only the check it had before that send.
 // - The project: a pending reminder keeps the project its create request went to. A not-added
@@ -851,7 +851,7 @@ var reminderOutbox = (function () {
   //   max             how many to try at most.
   //   startBy         none is started at or after this time (epoch ms).
   //   minRemainingMs  none is started with less than this left of the call.
-  //   markBeforeSend  store checkDuplicate (and the project) just before each create request.
+  // checkDuplicate (and, where it is kept, the project) is stored just before each create request.
   // Returns { sent, failed, stopped, lastMessage }, lastMessage being the last failure's text.
   async function sendEach(session, options) {
     var config = session.config;
@@ -877,11 +877,15 @@ var reminderOutbox = (function () {
         projectId: sameAddress && (pending || entry.args.instanceId) ? entry.projectId : null,
         checkDuplicate: sameAddress && !!entry.checkDuplicate,
       };
-      var outcome = await attemptCreate(session, item, options.markBeforeSend ? {
+      var outcome = await attemptCreate(session, item, {
         beforeSend: function (projectId) {
-          updateEntry(options.list, entry.id, function (e) { e.checkDuplicate = true; e.projectId = projectId; return e; });
+          updateEntry(options.list, entry.id, function (e) {
+            e.checkDuplicate = true;
+            if (pending || e.args.instanceId) e.projectId = projectId;
+            return e;
+          });
         },
-      } : null);
+      });
       if (outcome.kind === 'created' || outcome.kind === 'duplicate') {
         removeEntry(options.list, entry.id);
         result.sent++;
@@ -954,7 +958,6 @@ var reminderOutbox = (function () {
         max: options.max || Infinity,
         startBy: Math.min(session.start + FLUSH_START_LIMIT_MS, session.deadline),
         minRemainingMs: MIN_REQUEST_MS * 2,
-        markBeforeSend: true,
       });
     } finally {
       session.flushing = false;
@@ -974,7 +977,6 @@ var reminderOutbox = (function () {
       max: Infinity,
       startBy: id ? Infinity : session.start + FLUSH_START_LIMIT_MS,
       minRemainingMs: -Infinity,
-      markBeforeSend: false,
     });
   }
 

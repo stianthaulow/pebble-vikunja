@@ -220,6 +220,27 @@ test('a failed retry of a reminder from another address moves it to the current 
     [[ORIGIN, HOST, 'No default project is set in Vikunja.', new Date(env.clock.now).toISOString(), null]]);
 });
 
+test('a retry that ends mid-request checks for the task on the next retry', async () => {
+  const env = await connected();
+  setNotAdded(env, [notAddedEntry(env, 'one', '3')]);
+  let stored = null;
+  env.server.override = (req) => {
+    if (req.method !== 'PUT') return undefined;
+    // The task reaches Vikunja and the call ends before the answer: only what was stored before the
+    // request is left for the next call.
+    stored = new Map(env.local);
+    env.server.tasks.push({ id: 60, title: 'one', project_id: 3, created: new Date(req.at).toISOString() });
+    return 'hang';
+  };
+  await env.fresh().config({ type: 'retry', id: 'n-one' });
+  env.server.override = null;
+  const next = load({ clock: env.clock, server: env.server, local: stored, secure: env.secure });
+  const reply = await next.config({ type: 'retry', id: 'n-one' });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.message, 'Added “one”.');
+  assert.equal(env.server.created().length, 1);
+});
+
 test('a single retry is started even after 15 seconds; the automatic retry is not', async () => {
   const env = await connected();
   setPending(env, ['p1', 'p2', 'p3', 'p4', 'p5'].map((t) => pendingEntry(env, t, '3')));

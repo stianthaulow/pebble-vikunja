@@ -57,7 +57,6 @@ test('the due time is stated in the request time zone, whatever offset due_iso u
     const r = await env.create(Object.assign({ title: 'X' }, args));
     assert.equal(r.ok.text, 'Created Vikunja task “X” in Inbox, due ' + expected + '.');
   }
-  // due_date is always sent as given.
   assert.equal(env.server.created()[1].body.due_date, '2026-12-12T08:00:00Z');
 });
 

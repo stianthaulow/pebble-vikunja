@@ -937,7 +937,6 @@ async function handleSource(request, respond) {
         },
       }],
     });
-    // At most one reminder, in about 3 seconds.
     if (configured) await flushPending(bounded(await openSession(start), Date.now() + SOURCE_FLUSH_MS), { max: 1 });
     return;
   }
@@ -1100,7 +1099,6 @@ async function handleSave(message, start) {
     return reply(session, true, 'Address saved. Found ' + versionText + '.', null, { live: true });
   }
 
-  // Check the new token before keeping it.
   var trial = { config: config, token: tokenInput, start: start, deadline: start + CALL_LIMIT_MS };
   var user;
   try {

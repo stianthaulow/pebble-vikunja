@@ -1,9 +1,5 @@
-#
-# This file is the default set of rules to build a Pebble plugin: a pbw holding only the plugin's
-# script (and its config page, if it has one), with nothing to install on the watch.
-#
-# Feel free to customize this to your needs.
-#
+# Default rules to build a Pebble plugin: a pbw holding only the plugin's script (and its config page, if it
+# has one), with nothing to install on the watch.
 top = '.'
 out = 'build'
 

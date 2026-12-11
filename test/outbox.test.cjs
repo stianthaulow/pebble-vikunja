@@ -243,6 +243,24 @@ test('a retry of a default-project reminder from another address skips its dupli
   assert.deepEqual(paths(env), ['GET /api/v1/user', 'PUT /api/v1/projects/2/tasks']);
 });
 
+test('a retry of a reminder from another address that may have sent checks for it on the next retry', async () => {
+  const env = await connected();
+  setNotAdded(env, [notAddedEntry(env, 'elsewhere', null, { origin: 'https://old.example:443', host: 'old.example' })]);
+  env.server.override = (req) => {
+    if (req.method !== 'PUT') return undefined;
+    env.server.tasks.push({ id: 63, title: 'elsewhere', project_id: 2, created: new Date(req.at).toISOString() });
+    return 'hang';
+  };
+  const first = await env.fresh().config({ type: 'retry', id: 'n-elsewhere' });
+  assert.equal(first.ok, false);
+  assert.deepEqual(env.notAdded().map((e) => [e.origin, e.host, e.checkDuplicate]), [[ORIGIN, HOST, true]]);
+  env.server.override = null;
+  const reply = await env.fresh().config({ type: 'retry', id: 'n-elsewhere' });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.message, 'Added “elsewhere”.');
+  assert.equal(env.server.created().length, 1);
+});
+
 test('a failed retry of a reminder from another address moves it to the current address', async () => {
   const env = await connected();
   setNotAdded(env, [notAddedEntry(env, 'elsewhere', null, { origin: 'https://old.example:443', host: 'old.example' })]);

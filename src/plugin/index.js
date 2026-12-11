@@ -756,9 +756,9 @@ async function handleCreate(rawArgs, respond) {
 // - Oldest first: pending reminders by first attempt, not-added reminders in the order they were added.
 // - Never twice. checkDuplicate (look for the task in Vikunja before creating it) turns on once a
 //   create request may have reached Vikunja (see pendingOutcome), and is stored just before each
-//   create request in case the call ends mid-request. Once on it stays on,
-//   also when a pending reminder moves to "not added", except: a not-added reminder from another
-//   address is sent without the check.
+//   create request in case the call ends mid-request. Once on it stays on, also when a pending
+//   reminder moves to "not added", except: a not-added reminder from another address is sent without
+//   the check, and moves to the current address (check on) once its create request is sent there.
 // - The project: a reminder for the default project stores none and looks the default up again on
 //   every attempt; its duplicate check looks in every project, since the default may have changed.
 // - Never to another address. Pending reminders for another address move to "not added" (when the
@@ -854,7 +854,8 @@ var reminderOutbox = (function () {
   //   max             how many to try at most.
   //   startBy         none is started at or after this time (epoch ms).
   //   minRemainingMs  none is started with less than this left of the call.
-  // checkDuplicate (and, where it is kept, the project) is stored just before each create request.
+  // checkDuplicate, the current address (and, where it is kept, the project) are stored just before
+  // each create request.
   // Returns { sent, failed, stopped, lastMessage }, lastMessage being the last failure's text.
   async function sendEach(session, options) {
     var config = session.config;
@@ -884,6 +885,9 @@ var reminderOutbox = (function () {
         beforeSend: function (projectId) {
           updateEntry(options.list, entry.id, function (e) {
             e.checkDuplicate = true;
+            // From now on this address may have the task, so later attempts check for it here.
+            e.origin = config.origin;
+            e.host = config.host;
             if (e.args.instanceId) e.projectId = projectId;
             return e;
           });

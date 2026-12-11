@@ -1,0 +1,108 @@
+{
+  "name": "pebble-vikunja",
+  "author": "Stian Thaulow",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "pebble": {
+    "displayName": "Vikunja",
+    "uuid": "56ce3321-a333-4f5a-9fe4-2cad64cb035b",
+    "sdkVersion": "3",
+    "projectType": "plugin",
+    "configPage": "src/config.html",
+    "plugin": {
+      "description": "Creates reminders and list items as tasks in the user's self-hosted Vikunja, and lists the user's Vikunja projects so an agent can choose where an item goes.",
+      "script": "src/plugin/index.js",
+      "sources": [
+        {
+          "category": "reminders",
+          "items": [
+            "list"
+          ],
+          "properties": {
+            "name": [
+              "shortText"
+            ],
+            "destination": [
+              "shortText"
+            ],
+            "url": [
+              "longText"
+            ]
+          },
+          "supportsMultiple": true,
+          "callerPermissions": [],
+          "suggestedRefreshIntervalSec": 300
+        },
+        {
+          "category": "reminders",
+          "items": [
+            "configured"
+          ],
+          "properties": {
+            "name": [
+              "shortText"
+            ],
+            "configured": [
+              "boolean",
+              "shortText"
+            ]
+          },
+          "supportsMultiple": false,
+          "callerPermissions": [],
+          "suggestedRefreshIntervalSec": 60
+        }
+      ],
+      "actions": [
+        {
+          "name": "create_reminder",
+          "description": "Create a task in the user's Vikunja. Use instanceId from the reminders/list source to choose a project; without it the task goes to the user's default Vikunja project. due_iso is an absolute RFC3339 instant and must include the requested wall time's real UTC offset (for example, 2026-08-27T14:30:00-07:00 for 2:30 PM in Los Angeles, never 14:30:00Z). With due_iso the task gets a Vikunja reminder at the due time, or notify_before_ms earlier when given.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Task title."
+              },
+              "due_iso": {
+                "type": "string",
+                "format": "date-time",
+                "description": "Optional absolute RFC3339 due time with Z or a numeric UTC offset."
+              },
+              "timezone": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional IANA time-zone name supplied by Index; used to state the due time in the reply."
+              },
+              "notify_before_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2147483647,
+                "description": "Optional lead time in milliseconds for the Vikunja reminder before the due time; used only with due_iso."
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional Vikunja project id from the reminders/list source."
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "additionalProperties": false
+          },
+          "targets": [
+            "reminders/list"
+          ],
+          "destructive": false,
+          "requiresConfirmation": false,
+          "callerPermissions": []
+        }
+      ]
+    }
+  }
+}

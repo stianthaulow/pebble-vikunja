@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vikunja</title>
+  <!--
+    Settings page for the Vikunja plugin. It never calls Vikunja itself: everything goes to the plugin
+    with Pebble.sendMessage("plugin", ...), following CONFIG-PROTOCOL (getState, save, test, setOffered,
+    sendNow, retry, discard). Styling and the page/plugin handling are adapted from Webhook Actions'
+    settings page (akiersky/Pebble-VoiceHook, MIT).
+  -->
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f5f8; --card: #ffffff; --text: #1b1d24; --muted: #6b7080; --line: #dde0e8; --field-line: #868ca0;
+      --accent: #3558d8; --accent-ink: #3558d8; --accent-text: #ffffff; --soft: rgba(53,88,216,.12); --confirm-text: #ffffff;
+      --danger: #b42318; --ok-bg: #e3f5e8; --ok-text: #14532d; --err-bg: #fde4e4; --err-text: #7f1d1d; --warn-bg: #fdecc8; --warn-text: #5c3d00;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101218; --card: #1a1d26; --text: #eceef4; --muted: #9aa0b3; --line: #2c3040; --field-line: #6b7288;
+        --accent: #668dff; --accent-ink: #8fadff; --accent-text: #0b1020; --soft: rgba(102,141,255,.16); --confirm-text: #1b0a08;
+        --danger: #ff8a80; --ok-bg: #12301d; --ok-text: #b7ebc6; --err-bg: #3a1717; --err-text: #ffc9c9; --warn-bg: #3a2c0c; --warn-text: #fbd98a;
+      }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { font: 1rem/1.45 -apple-system, system-ui, Roboto, sans-serif; margin: 0; padding: 16px 16px 40px; background: var(--bg); color: var(--text); }
+    main { max-width: 560px; margin: 0 auto; }
+    header { display: flex; align-items: center; gap: 12px; margin: 4px 0 16px; }
+    .logo { width: 44px; height: 44px; border-radius: 12px; background: var(--accent); color: var(--accent-text); display: grid; place-items: center; flex: none; }
+    .logo svg { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    h1 { font-size: 1.375rem; margin: 0; line-height: 1.2; }
+    header p { margin: 2px 0 0; color: var(--muted); font-size: 0.875rem; }
+
+    #status { position: sticky; top: 8px; z-index: 5; margin: 0 0 12px; padding: 11px 14px; border-radius: 12px; font-size: 0.875rem; background: var(--card); border: 1px solid var(--line); box-shadow: 0 4px 14px rgba(0,0,0,.12); }
+    #status:not(.show) { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); box-shadow: none; }
+    #status.ok { background: var(--ok-bg); color: var(--ok-text); border-color: transparent; }
+    #status.error { background: var(--err-bg); color: var(--err-text); border-color: transparent; }
+    .warning { margin: 0 0 12px; padding: 11px 14px; border-radius: 12px; background: var(--warn-bg); color: var(--warn-text); font-size: 0.875rem; }
+    .warning strong { display: block; }
+
+    section { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+    h2 { font-size: 0.8125rem; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
+    label.field { display: block; font-size: 0.875rem; font-weight: 600; margin: 14px 0 6px; }
+    label.field:first-of-type { margin-top: 0; }
+    input[type=url], input[type=text], input[type=password] {
+      width: 100%; padding: 12px; font-size: 1rem; border: 1px solid var(--field-line); border-radius: 10px;
+      background: var(--bg); color: inherit; outline: none;
+    }
+    input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft); }
+    .hint { color: var(--muted); font-size: 0.8125rem; margin: 6px 0 0; }
+    .signed-in { margin: 12px 0 0; font-size: 0.875rem; font-weight: 600; color: var(--ok-text); }
+    code { background: var(--soft); padding: 1px 5px; border-radius: 5px; font-size: 0.8125rem; }
+    a { color: var(--accent-ink); }
+
+    button { font: inherit; font-size: 0.9375rem; font-weight: 600; padding: 12px 16px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); }
+    button.secondary { background: var(--soft); color: var(--accent-ink); }
+    button.small { padding: 8px 12px; font-size: 0.875rem; }
+    button[data-confirming] { background: var(--danger); color: var(--confirm-text); }
+    button:active { filter: brightness(.92); }
+    button:disabled, input:disabled { opacity: .5; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+
+    ol.steps { margin: 0; padding-left: 22px; font-size: 0.9375rem; }
+    ol.steps li { margin-bottom: 6px; }
+    ul.perms { margin: 6px 0 0; padding-left: 18px; }
+
+    .projects { list-style: none; margin: 0; padding: 0; }
+    .projects li { border-top: 1px solid var(--line); }
+    .projects li:first-child { border-top: 0; }
+    .projects label { display: flex; align-items: flex-start; gap: 12px; padding: 12px 0; min-height: 44px; cursor: pointer; }
+    .projects input[type=checkbox] { width: 20px; height: 20px; margin: 1px 0 0; flex: none; accent-color: var(--accent); }
+    .projects .name { font-weight: 500; overflow-wrap: anywhere; }
+    .projects .default { display: block; font-size: 0.8125rem; color: var(--muted); }
+
+    .row { display: flex; align-items: center; gap: 12px; }
+    .row .grow { flex: 1; }
+
+    .entries { list-style: none; margin: 0; padding: 0; }
+    .entries li { border-top: 1px solid var(--line); padding: 12px 0; }
+    .entries li:first-child { border-top: 0; padding-top: 0; }
+    .entries .title { font-weight: 600; overflow-wrap: anywhere; }
+    .entries .meta { font-size: 0.8125rem; color: var(--muted); }
+    .entries .reason { font-size: 0.875rem; color: var(--err-text); margin: 4px 0 8px; }
+    .entries .buttons { display: flex; gap: 8px; }
+
+    #preview { margin: 0 0 12px; padding: 11px 14px; border-radius: 12px; border: 1px dashed var(--field-line); font-size: 0.875rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="11" rx="3"/><path d="M9.3 8.2 L11.3 10.2 L14.7 6.3"/><ellipse cx="12" cy="18.5" rx="7.5" ry="3"/></svg>
+      </div>
+      <div>
+        <h1>Vikunja</h1>
+        <p id="summary">Index reminders and lists, saved as tasks in your Vikunja.</p>
+      </div>
+    </header>
+
+    <p id="preview" hidden>Preview: this page is open outside the Pebble app, so it can't reach the plugin. Open it from the plugin's settings in the Pebble app.</p>
+    <div id="status" role="status" aria-live="polite"></div>
+
+    <p id="insecureWarning" class="warning" role="alert" hidden></p>
+    <p id="permissionWarning" class="warning" role="alert" hidden></p>
+    <p id="defaultWarning" class="warning" role="alert" hidden>
+      <strong>Set a default project in Vikunja</strong>
+      Reminders that don't name a list go to your default project. In Vikunja, open Settings → General and choose a default project, then tap Test connection.
+    </p>
+
+    <section>
+      <h2>Connection</h2>
+      <label class="field" for="address">Vikunja address</label>
+      <input id="address" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://vikunja.example.com">
+      <p class="hint">Your instance's address, or any link from its web app. It must be reachable from this phone.</p>
+      <p class="hint" id="addressChanged" hidden>This is a different address from the saved one. If it is another server, the saved token is removed, so enter its token too.</p>
+
+      <label class="field" for="token">API token</label>
+      <input id="token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste your API token">
+      <p class="hint" id="tokenHint">Stays on this phone and is never shown again.</p>
+
+      <p class="signed-in" id="signedIn" hidden></p>
+
+      <div class="actions">
+        <button id="save" type="button">Save</button>
+        <button id="test" class="secondary" type="button">Test connection</button>
+      </div>
+    </section>
+
+    <section id="tokenHelp">
+      <h2>Create an API token</h2>
+      <ol class="steps">
+        <li>In Vikunja, open <b>Settings → API tokens</b> and create a token.</li>
+        <li>Give it these permissions, and no others:
+          <ul class="perms">
+            <li><code>projects</code> → <code>read_all</code></li>
+            <li><code>tasks</code> → <code>create</code></li>
+            <li><code>tasks</code> → <code>read_all</code></li>
+            <li><code>other</code> → <code>user</code></li>
+          </ul>
+        </li>
+        <li>Copy the token, paste it above and tap <b>Save</b>.</li>
+        <li>Allow the connection to your server when the Pebble app asks.</li>
+      </ol>
+      <p class="hint">When the token expires, create a new one and save it here. <a href="https://vikunja.io/docs/api-tokens/" id="docsLink">Vikunja's docs on API tokens</a></p>
+    </section>
+
+    <section>
+      <h2>Lists</h2>
+      <p class="hint" style="margin: 0 0 8px;">Projects Index can add list items to, as in “add milk to my shopping list”. Untick a project to keep it out. New projects are offered automatically.</p>
+      <ul class="projects" id="projects"></ul>
+      <p class="hint" id="noProjects">Save your address and token to see your projects.</p>
+    </section>
+
+    <section>
+      <h2>Pending reminders</h2>
+      <div class="row">
+        <p class="grow" id="pendingText" style="margin: 0;">None waiting.</p>
+        <button id="sendNow" class="secondary small" type="button">Send now</button>
+      </div>
+      <p class="hint">Reminders made while Vikunja couldn't be reached are kept on this phone and sent the next time the plugin runs.</p>
+    </section>
+
+    <section id="notAddedSection" hidden>
+      <h2>Not added</h2>
+      <p class="hint" style="margin: 0 0 12px;">These reminders could not be added to Vikunja. Fix the cause, then retry, or discard them.</p>
+      <ul class="entries" id="notAdded"></ul>
+    </section>
+  </main>
+
+  <script>
+    var PRODUCT = 'Vikunja';
+    var target = 'plugin';
+
+    var statusElement = document.getElementById('status');
+    var addressInput = document.getElementById('address');
+    var tokenInput = document.getElementById('token');
+    var tokenHint = document.getElementById('tokenHint');
+    var addressChanged = document.getElementById('addressChanged');
+    var signedIn = document.getElementById('signedIn');
+    var summaryElement = document.getElementById('summary');
+    var insecureWarning = document.getElementById('insecureWarning');
+    var permissionWarning = document.getElementById('permissionWarning');
+    var defaultWarning = document.getElementById('defaultWarning');
+    var tokenHelp = document.getElementById('tokenHelp');
+    var projectsList = document.getElementById('projects');
+    var noProjects = document.getElementById('noProjects');
+    var pendingText = document.getElementById('pendingText');
+    var sendNowButton = document.getElementById('sendNow');
+    var notAddedSection = document.getElementById('notAddedSection');
+    var notAddedList = document.getElementById('notAdded');
+    var saveButton = document.getElementById('save');
+    var testButton = document.getElementById('test');
+
+    var state = null;
+    var busy = false;
+    var hasPebble = typeof Pebble !== 'undefined' && Pebble && typeof Pebble.sendMessage === 'function';
+
+    function el(tag, props, children) {
+      var node = document.createElement(tag);
+      Object.keys(props || {}).forEach(function (key) { node[key] = props[key]; });
+      (children || []).forEach(function (child) { if (child != null) node.append(child); });
+      return node;
+    }
+
+    function setStatus(text, kind) {
+      statusElement.textContent = text || '';
+      statusElement.className = text ? 'show' + (kind ? ' ' + kind : '') : '';
+    }
+
+    // One message at a time: every button and checkbox is disabled while a message is in flight.
+    function setBusy(value) {
+      busy = value;
+      Array.prototype.forEach.call(document.querySelectorAll('button, input[type=checkbox]'), function (control) {
+        control.disabled = value || !hasPebble;
+      });
+      if (!value) sendNowButton.disabled = !hasPebble || !state || !state.pendingCount;
+    }
+
+    function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
+
+    function formatDate(iso) {
+      if (!iso) return '';
+      var date = new Date(iso);
+      if (isNaN(date.getTime())) return iso;
+      try {
+        return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+      } catch (error) {
+        return date.toLocaleString();
+      }
+    }
+
+    // ----- rendering the plugin's state -----
+    function permissionText(permission, host) {
+      if (!host || !permission || permission === 'granted') return null;
+      if (permission === 'denied') {
+        return PRODUCT + ' is blocked from connecting to ' + host + '. Turn it on under the plugin\'s permissions: ' +
+          'in this page\'s title bar, or on the plugin\'s page in the Pebble app. Then tap Test connection.';
+      }
+      return PRODUCT + ' needs your permission to connect to ' + host + '. Allow it in this page\'s title bar, ' +
+        'or under the plugin\'s permissions in the Pebble app. Then tap Test connection.';
+    }
+
+    function renderProjects(projects) {
+      projectsList.replaceChildren();
+      noProjects.hidden = projects.length > 0;
+      if (!projects.length) {
+        noProjects.textContent = state && state.tokenSaved
+          ? 'No projects to show. Tap Test connection to load them again.'
+          : 'Save your address and token to see your projects.';
+      }
+      projects.forEach(function (project) {
+        var box = el('input', { type: 'checkbox', checked: !!project.offered, disabled: busy || !hasPebble });
+        box.onchange = function () { setOffered(project, box); };
+        var text = el('span', {}, [el('span', { className: 'name', textContent: project.name })]);
+        if (project.isDefault) {
+          text.append(el('span', { className: 'default', textContent: 'Default project: always used when no list is named' }));
+        }
+        projectsList.append(el('li', {}, [el('label', {}, [box, text])]));
+      });
+    }
+
+    function renderNotAdded(entries) {
+      notAddedList.replaceChildren();
+      notAddedSection.hidden = !entries.length;
+      entries.forEach(function (entry) {
+        var meta = [];
+        if (entry.projectName) meta.push('List: ' + entry.projectName);
+        if (entry.due_iso) meta.push('Due ' + formatDate(entry.due_iso));
+        if (entry.at) meta.push('Made ' + formatDate(entry.at));
+        var retry = el('button', { type: 'button', className: 'secondary small', textContent: 'Retry', disabled: busy || !hasPebble });
+        var discard = el('button', { type: 'button', className: 'secondary small', textContent: 'Discard', disabled: busy || !hasPebble });
+        retry.onclick = function () { run({ type: 'retry', id: entry.id }, 'Retrying “' + entry.title + '”…'); };
+        twoStep(discard, 'Tap again to discard', function () {
+          run({ type: 'discard', id: entry.id }, 'Discarding…');
+        });
+        notAddedList.append(el('li', {}, [
+          el('div', { className: 'title', textContent: entry.title }),
+          meta.length ? el('div', { className: 'meta', textContent: meta.join(' · ') }) : null,
+          el('div', { className: 'reason', textContent: entry.reason }),
+          el('div', { className: 'buttons' }, [retry, discard])
+        ]));
+      });
+    }
+
+    // fillFields: put the saved address in the field. Only on first load and after a save, so a
+    // reply to another message never overwrites what the user is typing.
+    function render(next, fillFields) {
+      if (!next) return;
+      state = next;
+      if (fillFields) {
+        addressInput.value = state.address || '';
+        tokenInput.value = '';
+      }
+      updateAddressChanged();
+
+      tokenInput.placeholder = state.tokenSaved ? 'Token saved' : 'Paste your API token';
+      tokenHint.textContent = state.tokenSaved
+        ? 'Leave blank to keep the saved token. It stays on this phone and is never shown again.'
+        : 'Stays on this phone and is never shown again.';
+      signedIn.hidden = !(state.tokenSaved && state.username);
+      signedIn.textContent = 'Token saved, signed in as ' + (state.username || '') + '.';
+
+      summaryElement.textContent = state.host && state.tokenSaved
+        ? 'Saving to ' + state.host + (state.version ? ' (Vikunja ' + state.version + ')' : '') + '.'
+        : 'Index reminders and lists, saved as tasks in your Vikunja.';
+
+      insecureWarning.hidden = !state.insecure;
+      insecureWarning.textContent = (state.host || 'This server') +
+        ' uses http, so your token and reminders are sent without encryption. Use an https address if you can.';
+
+      var permission = permissionText(state.permission, state.host);
+      permissionWarning.hidden = !permission;
+      permissionWarning.textContent = permission || '';
+
+      defaultWarning.hidden = !state.defaultProjectMissing;
+
+      renderProjects(state.projects || []);
+
+      var pending = state.pendingCount || 0;
+      pendingText.textContent = pending
+        ? plural(pending, 'reminder', 'reminders') + ' waiting to be sent to Vikunja.'
+        : 'None waiting.';
+      sendNowButton.disabled = busy || !hasPebble || !pending;
+
+      renderNotAdded(state.notAdded || []);
+    }
+
+    function updateAddressChanged() {
+      var saved = state && state.address;
+      addressChanged.hidden = !(saved && state.tokenSaved && addressInput.value.trim() && addressInput.value.trim() !== saved);
+    }
+    addressInput.addEventListener('input', updateAddressChanged);
+
+    // ----- talking to the plugin -----
+    function send(message) { return Pebble.sendMessage(target, message); }
+
+    function showReply(reply, fallback) {
+      if (reply.error) setStatus(reply.error, 'error');
+      else if (reply.message) setStatus(reply.message, reply.ok === false ? 'error' : 'ok');
+      else if (reply.ok === false) setStatus('That did not work. Try again.', 'error');
+      else setStatus(fallback || '', 'ok');
+    }
+
+    // Sends one message, shows its reply and renders the returned state.
+    async function run(message, pendingText, options) {
+      if (busy || !hasPebble) return null;
+      options = options || {};
+      var trigger = document.activeElement;
+      setBusy(true);
+      setStatus(pendingText);
+      try {
+        var reply = await send(message) || {};
+        render(reply.state, options.fillFields && reply.ok !== false);
+        showReply(reply, options.done);
+        return reply;
+      } catch (error) {
+        setStatus('Could not reach the ' + PRODUCT + ' plugin. Close this page and open it again.', 'error');
+        return null;
+      } finally {
+        setBusy(false);
+        if (trigger && document.contains(trigger) && !trigger.disabled) trigger.focus();
+      }
+    }
+
+    async function setOffered(project, box) {
+      var reply = await run({ type: 'setOffered', projectId: project.id, offered: box.checked },
+        box.checked ? 'Offering ' + project.name + '…' : 'Hiding ' + project.name + '…',
+        { done: box.checked ? project.name + ' is offered as a list.' : project.name + ' is no longer offered.' });
+      // If the plugin did not answer with a new state, put the box back the way the plugin has it.
+      if (!reply || !reply.state) box.checked = !!project.offered;
+    }
+
+    // A destructive button asks for a second tap within four seconds before it acts.
+    function twoStep(button, confirmText, action) {
+      var original = button.textContent;
+      var timer = null;
+      function reset() {
+        clearTimeout(timer);
+        timer = null;
+        button.textContent = original;
+        button.removeAttribute('data-confirming');
+      }
+      button.onclick = function () {
+        if (timer) { reset(); action(); return; }
+        button.textContent = confirmText;
+        button.setAttribute('data-confirming', 'true');
+        timer = setTimeout(reset, 4000);
+      };
+    }
+
+    saveButton.onclick = function () {
+      var address = addressInput.value.trim();
+      if (!address) {
+        setStatus('Enter your Vikunja address.', 'error');
+        addressInput.focus();
+        return;
+      }
+      if (!tokenInput.value.trim() && !(state && state.tokenSaved)) {
+        setStatus('Paste an API token from Vikunja (Settings → API tokens).', 'error');
+        tokenInput.focus();
+        return;
+      }
+      run({ type: 'save', address: address, token: tokenInput.value.trim() }, 'Connecting to Vikunja…',
+        { fillFields: true, done: 'Saved.' });
+    };
+
+    testButton.onclick = function () { run({ type: 'test' }, 'Testing the connection…'); };
+
+    sendNowButton.onclick = function () {
+      run({ type: 'sendNow' }, 'Sending pending reminders…', { done: 'Done.' });
+    };
+
+    document.getElementById('docsLink').onclick = function (event) {
+      event.preventDefault();
+      if (hasPebble && typeof Pebble.openUrl === 'function') Pebble.openUrl(this.href);
+      else window.open(this.href, '_blank', 'noopener');
+    };
+
+    // ----- start -----
+    // The Pebble app can announce 'ready' again while the page is open (when the plugin restarts or
+    // the app comes back to the front). The state is loaded once, so typing in progress is kept, and
+    // again only if the first load failed.
+    var loaded = false;
+    var loading = false;
+    async function load() {
+      if (loaded || loading) return;
+      loading = true;
+      setBusy(true);
+      setStatus('Loading…');
+      try {
+        var reply = await send({ type: 'getState' }) || {};
+        render(reply.state, true);
+        loaded = !!reply.state;
+        if (reply.error) setStatus(reply.error, 'error');
+        else if (reply.message) setStatus(reply.message, 'ok');
+        else setStatus('');
+        if (!loaded && !reply.error) setStatus('Could not load your settings. Close this page and open it again.', 'error');
+      } catch (error) {
+        setStatus('Could not reach the ' + PRODUCT + ' plugin. Close this page and open it again.', 'error');
+      } finally {
+        loading = false;
+        setBusy(false);
+      }
+    }
+
+    if (hasPebble) {
+      Pebble.addEventListener('ready', function (event) { if (event && event.target === target) load(); });
+      if (typeof Pebble.readyTargets === 'function' && Pebble.readyTargets().indexOf(target) !== -1) load();
+      else setStatus('Starting the ' + PRODUCT + ' plugin…');
+    } else {
+      // Opened in a normal browser: show the layout with an empty state and say why nothing works.
+      document.getElementById('preview').hidden = false;
+      render({
+        address: null, apiBase: null, insecure: false, permission: null, host: null, tokenSaved: false,
+        username: null, version: null, defaultProjectId: null, defaultProjectMissing: false,
+        projects: [], pendingCount: 0, notAdded: []
+      }, true);
+      setBusy(false);
+    }
+  </script>
+</body>
+</html>

@@ -245,3 +245,30 @@ test('saving the same origin again keeps the token and pending reminders', async
   assert.equal(env.pending().length, 1);
   assert.equal(env.secure.size, 1);
 });
+
+test('the duplicate check only matches a task with the same due time', async () => {
+  const env = await connected();
+  env.server.mode = 'hang';
+  await env.create({ title: 'Take medication', due_iso: '2026-12-12T09:00:00+01:00', instanceId: '3' });
+  // Same title and project, but due another time: a different reminder.
+  env.server.tasks.push({ id: 60, title: 'Take medication', project_id: 3, due_date: '2026-12-11T08:00:00Z', created: new Date(env.clock.now).toISOString() });
+  // Same title, no due time.
+  env.server.tasks.push({ id: 61, title: 'Take medication', project_id: 3, due_date: '0001-01-01T00:00:00Z', created: new Date(env.clock.now).toISOString() });
+  env.server.mode = 'up';
+  env.server.requests.length = 0;
+  await env.fresh().source('configured');
+  assert.deepEqual(env.server.created().map((q) => q.body.due_date), ['2026-12-12T09:00:00+01:00']);
+  assert.equal(env.pending().length, 0);
+});
+
+test('the duplicate check matches the same due time written with another offset', async () => {
+  const env = await connected();
+  env.server.mode = 'hang';
+  await env.create({ title: 'Take medication', due_iso: '2026-12-12T09:00:00+01:00', instanceId: '3' });
+  env.server.tasks.push({ id: 62, title: 'Take medication', project_id: 3, due_date: '2026-12-12T08:00:00Z', created: new Date(env.clock.now).toISOString() });
+  env.server.mode = 'up';
+  env.server.requests.length = 0;
+  await env.fresh().source('configured');
+  assert.equal(env.server.created().length, 0);
+  assert.equal(env.pending().length, 0);
+});

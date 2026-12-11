@@ -23,3 +23,11 @@ _Avoid_: Queued task, offline task
 **Default project**:
 The project set as default in the user's Vikunja account, which receives Index reminders that name no project, whether or not it is offered.
 _Avoid_: Inbox, fallback project
+
+**Not-added reminder**:
+An Index reminder that could not become a task (no API token, token rejected, project gone, no default project, or saved for a previous address), kept on the phone until the user retries or discards it. Listed under "Not added" in the settings page.
+_Avoid_: Failed reminder, rejected reminder
+
+**Reminder outbox**:
+Everything the plugin keeps about Index reminders that are not yet tasks, the pending reminders and the not-added reminders, and the rules for sending them: oldest first, never twice, never to another address.
+_Avoid_: Queue, retry list

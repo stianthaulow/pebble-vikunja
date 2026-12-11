@@ -2,3 +2,4 @@
 build/
 *.pbw
 node_modules/
+.lock-waf*

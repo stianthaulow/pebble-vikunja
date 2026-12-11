@@ -609,54 +609,64 @@ function pendingOutcome(failure, projectId, sent) {
 }
 
 // Tries to turn one reminder into a task. item: { args, projectId?, checkDuplicate?, firstAttempt }.
-// hooks.beforeSend runs just before the create request is sent. Every Vikunja failure becomes an
-// outcome; a rejected token (outcome.auth) is already remembered by the client.
+// hooks.beforeSend runs just before the create request is sent. Never throws: every Vikunja failure
+// becomes an outcome, and a rejected token (outcome.auth) is already remembered by the client.
 async function attemptCreate(session, item, hooks) {
-  var args = item.args;
-  var projectId = item.projectId || (args.instanceId ? Number(args.instanceId) : null);
-  var usedDefault = !args.instanceId;
-  if (!projectId) {
-    var user = await fetchUser(session);
-    if (!user.ok) {
-      if (user.failure === 'auth') return authFailure();
-      if (user.failure === 'network') return pendingOutcome(user, null, false);
-      return statusFailure(user.status, user.data, null, usedDefault);
+  var projectId = null;
+  var sending = false;
+  try {
+    var args = item.args;
+    projectId = item.projectId || (args.instanceId ? Number(args.instanceId) : null);
+    var usedDefault = !args.instanceId;
+    if (!projectId) {
+      var user = await fetchUser(session);
+      if (!user.ok) {
+        if (user.failure === 'auth') return authFailure();
+        if (user.failure === 'network') return pendingOutcome(user, null, false);
+        return statusFailure(user.status, user.data, null, usedDefault);
+      }
+      if (!user.value.defaultProjectId) {
+        return { kind: 'failed', code: 'UNKNOWN', message: NO_DEFAULT_TEXT, reason: 'No default project is set in Vikunja.', keep: true };
+      }
+      projectId = user.value.defaultProjectId;
     }
-    if (!user.value.defaultProjectId) {
-      return { kind: 'failed', code: 'UNKNOWN', message: NO_DEFAULT_TEXT, reason: 'No default project is set in Vikunja.', keep: true };
-    }
-    projectId = user.value.defaultProjectId;
-  }
 
-  if (item.checkDuplicate) {
-    // Vikunja stores `created` in whole seconds, so the attempt time is rounded down. The title goes in
-    // `s`, never in `filter`: quotes or & in a title break the filter parser.
-    var since = new Date(Math.floor((item.firstAttempt || Date.now()) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    var filter = 'project = ' + projectId + " && created >= '" + since + "'";
-    // Only a 401 means the token was rejected; any other error answer skips the check.
-    var found = await request(session, 'GET', '/tasks?s=' + encodeURIComponent(args.title) + '&filter=' + encodeURIComponent(filter) +
-      '&per_page=' + PER_PAGE, { authStatuses: [401] });
-    if (!found.ok && found.failure === 'auth') return authFailure();
-    if (!found.ok && found.failure === 'network') return pendingOutcome(found, projectId, false);
-    if (found.ok && Array.isArray(found.value)) {
-      var exists = found.value.some(function (task) {
-        return task && task.title === args.title && (task.project_id === undefined || task.project_id === projectId);
-      });
-      if (exists) return { kind: 'duplicate', projectId: projectId };
+    if (item.checkDuplicate) {
+      // Vikunja stores `created` in whole seconds, so the attempt time is rounded down. The title goes in
+      // `s`, never in `filter`: quotes or & in a title break the filter parser.
+      var since = new Date(Math.floor((item.firstAttempt || Date.now()) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      var filter = 'project = ' + projectId + " && created >= '" + since + "'";
+      // Only a 401 means the token was rejected; any other error answer skips the check.
+      var found = await request(session, 'GET', '/tasks?s=' + encodeURIComponent(args.title) + '&filter=' + encodeURIComponent(filter) +
+        '&per_page=' + PER_PAGE, { authStatuses: [401] });
+      if (!found.ok && found.failure === 'auth') return authFailure();
+      if (!found.ok && found.failure === 'network') return pendingOutcome(found, projectId, false);
+      if (found.ok && Array.isArray(found.value)) {
+        var exists = found.value.some(function (task) {
+          return task && task.title === args.title && (task.project_id === undefined || task.project_id === projectId);
+        });
+        if (exists) return { kind: 'duplicate', projectId: projectId };
+      }
     }
-  }
 
-  if (hooks && hooks.beforeSend) hooks.beforeSend(projectId);
-  // A 403 here means the project is gone or closed to this user, not a rejected token.
-  var result = await request(session, 'PUT', '/projects/' + projectId + '/tasks', { body: taskBody(args), authStatuses: [401] });
-  if (result.ok) return { kind: 'created', projectId: projectId, task: result.value || {} };
-  if (result.failure === 'auth') return authFailure();
-  if (result.failure === 'network') return pendingOutcome(result, projectId, true);
-  if (result.status === 502 || result.status === 503 || result.status === 504) {
-    // A proxy in front of Vikunja: the request may have reached it.
-    return pendingOutcome(networkFailure(session, result.status === 504 ? 'timeout' : 'unreachable'), projectId, true);
+    sending = true;
+    if (hooks && hooks.beforeSend) hooks.beforeSend(projectId);
+    // A 403 here means the project is gone or closed to this user, not a rejected token.
+    var result = await request(session, 'PUT', '/projects/' + projectId + '/tasks', { body: taskBody(args), authStatuses: [401] });
+    if (result.ok) return { kind: 'created', projectId: projectId, task: result.value || {} };
+    if (result.failure === 'auth') return authFailure();
+    if (result.failure === 'network') return pendingOutcome(result, projectId, true);
+    if (result.status === 502 || result.status === 503 || result.status === 504) {
+      // A proxy in front of Vikunja: the request may have reached it.
+      return pendingOutcome(networkFailure(session, result.status === 504 ? 'timeout' : 'unreachable'), projectId, true);
+    }
+    return statusFailure(result.status, result.data, projectId, usedDefault);
+  } catch (error) {
+    // Only the phone's storage throws here. The reminder is kept as pending, checked for first if the
+    // create request was about to be sent.
+    console.error(PRODUCT + ' create failed: ' + (error && error.message));
+    return pendingOutcome(networkFailure(session, 'unreachable'), projectId, sending);
   }
-  return statusFailure(result.status, result.data, projectId, usedDefault);
 }
 
 function statusFailure(status, data, projectId, usedDefault) {
@@ -686,199 +696,6 @@ function statusFailure(status, data, projectId, usedDefault) {
   };
 }
 
-function reminderTitleOf(entry) {
-  return entry && entry.args ? entry.args.title : '';
-}
-
-function addNotAdded(entry, reason, config) {
-  var list = readList(NOT_ADDED_KEY);
-  var projectId = entry.projectId || (entry.args.instanceId ? Number(entry.args.instanceId) : null);
-  list.push({
-    id: entry.id || newId(),
-    origin: entry.origin || (config && config.origin) || null,
-    host: entry.host || (config && config.host) || null,
-    args: entry.args,
-    // A reminder for the default project looks the default up again on every retry.
-    projectId: entry.args.instanceId ? projectId : null,
-    projectName: entry.args.instanceId ? (entry.projectName || cachedProjectName(config, projectId)) : (entry.projectName || null),
-    checkDuplicate: !!entry.checkDuplicate,
-    firstAttempt: entry.firstAttempt || Date.now(),
-    reason: reason,
-    at: new Date().toISOString(),
-  });
-  writeJson(NOT_ADDED_KEY, list);
-}
-
-function addPending(item, outcome, config) {
-  var list = readList(PENDING_KEY);
-  list.push({
-    id: item.id || newId(),
-    origin: config.origin,
-    host: config.host,
-    args: item.args,
-    projectId: outcome.projectId || item.projectId || null,
-    firstAttempt: item.firstAttempt,
-    checkDuplicate: !!item.checkDuplicate || outcome.maybeSent,
-  });
-  writeJson(PENDING_KEY, list);
-}
-
-function updateEntry(key, id, change) {
-  var list = readList(key);
-  list = list.map(function (entry) { return entry.id === id ? change(entry) : entry; });
-  writeJson(key, list);
-}
-
-function removeEntry(key, id) {
-  writeJson(key, readList(key).filter(function (entry) { return entry.id !== id; }));
-}
-
-// Pending reminders captured for another address go to "not added": they are never sent elsewhere.
-function movePendingToNotAdded(origin, reason) {
-  var pending = readList(PENDING_KEY);
-  var keep = [];
-  pending.forEach(function (entry) {
-    if (origin === null || entry.origin === origin) addNotAdded(entry, reason, null);
-    else keep.push(entry);
-  });
-  writeJson(PENDING_KEY, keep);
-}
-
-function pendingForOrigin(origin) {
-  return readList(PENDING_KEY).filter(function (entry) { return entry.origin === origin; })
-    .sort(function (a, b) { return (a.firstAttempt || 0) - (b.firstAttempt || 0); });
-}
-
-// Only one session sends pending reminders at a time.
-function acquireFlushLock(session) {
-  var lock = readJson(FLUSH_LOCK_KEY, null);
-  if (lock && typeof lock.until === 'number' && lock.until > Date.now()) return false;
-  writeJson(FLUSH_LOCK_KEY, { until: session.deadline + 1000 });
-  return true;
-}
-
-function releaseFlushLock() {
-  localStorage.removeItem(FLUSH_LOCK_KEY);
-}
-
-// Sends pending reminders oldest first while the call has time left. Stops at the first one that
-// can't reach Vikunja. options.max caps how many are tried. Returns { sent, failed, stopped } where
-// stopped is the client's network failure, if any.
-async function flushPending(session, options) {
-  options = options || {};
-  var result = { sent: 0, failed: 0, stopped: null };
-  var config = session.config;
-  if (!config || !config.origin || !session.token || session.flushing) return result;
-  var others = readList(PENDING_KEY).filter(function (entry) { return entry.origin !== config.origin; });
-  if (others.length) {
-    others.forEach(function (entry) { movePendingToNotAdded(entry.origin, addressChangedReason(entry.host)); });
-  }
-  if (!pendingForOrigin(config.origin).length) return result;
-  if (!acquireFlushLock(session)) return result;
-  session.flushing = true;
-  var limit = Math.min(session.start + FLUSH_START_LIMIT_MS, session.deadline);
-  var max = options.max || Infinity;
-  var tried = {};
-  var count = 0;
-  try {
-    while (count < max && Date.now() < limit && remaining(session) >= MIN_REQUEST_MS * 2) {
-      var next = pendingForOrigin(config.origin).filter(function (entry) { return !tried[entry.id]; })[0];
-      if (!next) break;
-      tried[next.id] = true;
-      count++;
-      var outcome = await attemptCreate(session, next, {
-        beforeSend: function (projectId) {
-          // If this session ends mid-request, the next one checks for a duplicate first.
-          updateEntry(PENDING_KEY, next.id, function (entry) { entry.checkDuplicate = true; entry.projectId = projectId; return entry; });
-        },
-      });
-      if (outcome.kind === 'created' || outcome.kind === 'duplicate') {
-        removeEntry(PENDING_KEY, next.id);
-        result.sent++;
-        continue;
-      }
-      if (outcome.kind === 'pending') {
-        updateEntry(PENDING_KEY, next.id, function (entry) {
-          // `entry` is the stored copy, which beforeSend may already have marked.
-          entry.checkDuplicate = !!entry.checkDuplicate || !!next.checkDuplicate || outcome.maybeSent;
-          if (outcome.projectId) entry.projectId = outcome.projectId;
-          return entry;
-        });
-        result.stopped = outcome.failure;
-        break;
-      }
-      removeEntry(PENDING_KEY, next.id);
-      addNotAdded(Object.assign({}, next, { projectId: outcome.projectId || next.projectId }), outcome.reason || outcome.message, config);
-      result.failed++;
-      if (outcome.auth) break;
-    }
-  } finally {
-    session.flushing = false;
-    releaseFlushLock();
-  }
-  return result;
-}
-
-function addressChangedReason(host) {
-  return 'Saved for ' + (host || 'another address') + ', which is no longer the Vikunja address, so it was not sent.';
-}
-
-// Retries "not added" reminders: the one with `onlyId` (the user's Retry), else every one saved for the
-// current address (after a new token). A reminder for a named project on another address can't be
-// retried: the same project id means a different project there.
-async function retryNotAdded(session, onlyId) {
-  var result = { added: 0, failed: 0, stopped: null, lastMessage: null };
-  var config = session.config;
-  if (!config || !session.token) return result;
-  var list = readList(NOT_ADDED_KEY).filter(function (entry) {
-    return onlyId ? entry.id === onlyId : entry.origin === config.origin;
-  });
-  for (var i = 0; i < list.length; i++) {
-    var entry = list[i];
-    if (!onlyId && Date.now() >= session.start + FLUSH_START_LIMIT_MS) break;
-    var sameOrigin = entry.origin === config.origin;
-    if (!sameOrigin && entry.args.instanceId) {
-      var reason = 'It was for a project on ' + (entry.host || 'another address') + '. Add it in Vikunja by hand, then discard it here.';
-      updateEntry(NOT_ADDED_KEY, entry.id, function (e) { e.reason = reason; e.at = new Date().toISOString(); return e; });
-      result.failed++;
-      result.lastMessage = reason;
-      continue;
-    }
-    var item = {
-      id: entry.id, args: entry.args, firstAttempt: entry.firstAttempt,
-      projectId: sameOrigin && entry.args.instanceId ? entry.projectId : null,
-      checkDuplicate: sameOrigin && !!entry.checkDuplicate,
-    };
-    var outcome = await attemptCreate(session, item);
-    if (outcome.kind === 'created' || outcome.kind === 'duplicate') {
-      removeEntry(NOT_ADDED_KEY, entry.id);
-      result.added++;
-      continue;
-    }
-    if (outcome.kind === 'pending') {
-      result.stopped = outcome.failure;
-      // Kept here for another retry, which first checks whether this attempt created the task.
-      updateEntry(NOT_ADDED_KEY, entry.id, function (e) {
-        e.checkDuplicate = !!e.checkDuplicate || outcome.maybeSent;
-        if (e.args.instanceId && outcome.projectId) e.projectId = outcome.projectId;
-        return e;
-      });
-      break;
-    }
-    updateEntry(NOT_ADDED_KEY, entry.id, function (e) {
-      e.reason = outcome.reason || outcome.message;
-      e.at = new Date().toISOString();
-      e.origin = config.origin;
-      e.host = config.host;
-      return e;
-    });
-    result.failed++;
-    result.lastMessage = outcome.message;
-    if (outcome.auth) break;
-  }
-  return result;
-}
-
 async function handleCreate(rawArgs, respond) {
   var start = Date.now();
   var valid = validateArgs(rawArgs);
@@ -895,7 +712,7 @@ async function handleCreate(rawArgs, respond) {
   }
   var item = { id: newId(), origin: config.origin, host: config.host, args: args, firstAttempt: start };
   if (!session.token) {
-    addNotAdded(item, 'No API token was saved.', config);
+    reminderOutbox.record(config, item, { kind: 'failed', keep: true, reason: 'No API token was saved.' });
     respond.error('AUTH_REQUIRED', 'Save a Vikunja API token in the Vikunja plugin\'s settings. The reminder is listed under "Not added" there.');
     return;
   }
@@ -906,22 +723,287 @@ async function handleCreate(rawArgs, respond) {
     var reply = { text: createdText(args, name) };
     if (outcome.task && typeof outcome.task.id === 'number') reply.url = frontendBase(session.config) + 'tasks/' + outcome.task.id;
     respond.ok(reply);
-    await flushPending(session);
+    await reminderOutbox.send(session);
     return;
   }
   if (outcome.kind === 'duplicate') {
     respond.ok({ text: createdText(args, await projectName(session, outcome.projectId)) });
     return;
   }
+  reminderOutbox.record(config, item, outcome);
   if (outcome.kind === 'pending') {
-    addPending(item, outcome, config);
     // An ok reply, so the Index feed doesn't offer a retry that would create the task twice.
     respond.ok({ text: outcome.notAllowed ? notAllowedPendingText(config.host) : PENDING_TEXT });
     return;
   }
-  if (outcome.keep) addNotAdded(Object.assign({}, item, { projectId: outcome.projectId }), outcome.reason || outcome.message, config);
   respond.error(outcome.code, outcome.message);
 }
+
+// ---- reminder outbox ----
+//
+// The reminder outbox keeps the Index reminders that are not tasks yet, in two lists that only this
+// section reads or writes:
+//   pending reminders (PENDING_KEY): Vikunja could not be reached. Sent on later calls.
+//     { id, origin, host, args, projectId, firstAttempt, checkDuplicate }
+//   not-added reminders (NOT_ADDED_KEY): Vikunja or the setup said no. Sent only when the user retries
+//     one, or for the current address after a new token is saved.
+//     { id, origin, host, args, projectId, projectName, checkDuplicate, firstAttempt, reason, at }
+//
+// The rules for sending them, all in sendEach:
+// - Oldest first: pending reminders by first attempt, not-added reminders in the order they were added.
+// - Never twice. checkDuplicate (look for the task in Vikunja before creating it) turns on once a
+//   create request may have reached Vikunja (see pendingOutcome), and, for pending reminders, is
+//   stored just before each create request in case the call ends mid-request. Once on it stays on,
+//   except: a not-added reminder from another address is sent without the check, and a pending
+//   reminder that moves to "not added" after a refusal keeps only the check it had before that send.
+// - The project: a pending reminder keeps the project its create request went to. A not-added
+//   reminder for the default project stores none and looks the default up again on every attempt.
+// - Never to another address. Pending reminders for another address move to "not added" (when the
+//   address is saved, and before every send). A not-added reminder for a named project on another
+//   address is never sent: the same id is a different project there. One for the default project
+//   goes to the current default.
+// - Stop at the first reminder that can't reach Vikunja, and at a rejected token.
+// - Time: sending pending reminders starts nothing after FLUSH_START_LIMIT_MS or with less than two
+//   MIN_REQUEST_MS left; the retry after a new token starts nothing after FLUSH_START_LIMIT_MS; the
+//   user's Retry of one reminder is always started.
+// - Only one call sends pending reminders at a time (FLUSH_LOCK_KEY).
+var reminderOutbox = (function () {
+  function titleOf(entry) {
+    return entry && entry.args ? entry.args.title : '';
+  }
+
+  function addressChangedReason(host) {
+    return 'Saved for ' + (host || 'another address') + ', which is no longer the Vikunja address, so it was not sent.';
+  }
+
+  function otherAddressReason(host) {
+    return 'It was for a project on ' + (host || 'another address') + '. Add it in Vikunja by hand, then discard it here.';
+  }
+
+  // config, when given, fills in the address and the project name for a new reminder.
+  function addNotAdded(entry, reason, config) {
+    var list = readList(NOT_ADDED_KEY);
+    var projectId = entry.projectId || (entry.args.instanceId ? Number(entry.args.instanceId) : null);
+    list.push({
+      id: entry.id || newId(),
+      origin: entry.origin || (config && config.origin) || null,
+      host: entry.host || (config && config.host) || null,
+      args: entry.args,
+      // A reminder for the default project looks the default up again on every retry.
+      projectId: entry.args.instanceId ? projectId : null,
+      projectName: entry.args.instanceId ? (entry.projectName || cachedProjectName(config, projectId)) : (entry.projectName || null),
+      checkDuplicate: !!entry.checkDuplicate,
+      firstAttempt: entry.firstAttempt || Date.now(),
+      reason: reason,
+      at: new Date().toISOString(),
+    });
+    writeJson(NOT_ADDED_KEY, list);
+  }
+
+  function addPending(item, outcome, config) {
+    var list = readList(PENDING_KEY);
+    list.push({
+      id: item.id || newId(),
+      origin: config.origin,
+      host: config.host,
+      args: item.args,
+      projectId: outcome.projectId || item.projectId || null,
+      firstAttempt: item.firstAttempt,
+      checkDuplicate: !!item.checkDuplicate || outcome.maybeSent,
+    });
+    writeJson(PENDING_KEY, list);
+  }
+
+  function updateEntry(key, id, change) {
+    writeJson(key, readList(key).map(function (entry) { return entry.id === id ? change(entry) : entry; }));
+  }
+
+  function removeEntry(key, id) {
+    writeJson(key, readList(key).filter(function (entry) { return entry.id !== id; }));
+  }
+
+  function pendingFor(origin) {
+    return readList(PENDING_KEY).filter(function (entry) { return entry.origin === origin; })
+      .sort(function (a, b) { return (a.firstAttempt || 0) - (b.firstAttempt || 0); });
+  }
+
+  function acquireLock(session) {
+    var lock = readJson(FLUSH_LOCK_KEY, null);
+    if (lock && typeof lock.until === 'number' && lock.until > Date.now()) return false;
+    writeJson(FLUSH_LOCK_KEY, { until: session.deadline + 1000 });
+    return true;
+  }
+
+  function releaseLock() {
+    localStorage.removeItem(FLUSH_LOCK_KEY);
+  }
+
+  function noResult() {
+    return { sent: 0, failed: 0, stopped: null, lastMessage: null };
+  }
+
+  // The one send loop, for both lists. Tries one reminder at a time until none is left, one can't reach
+  // Vikunja (stopped: the client's network failure) or the token is rejected. options:
+  //   list            PENDING_KEY or NOT_ADDED_KEY. A pending reminder that fails moves to "not added";
+  //                   a not-added one stays, with the new reason and the current address.
+  //   candidates()    the reminders to send, in order; read again before each one, and any already
+  //                   tried in this loop are skipped.
+  //   max             how many to try at most.
+  //   startBy         none is started at or after this time (epoch ms).
+  //   minRemainingMs  none is started with less than this left of the call.
+  //   markBeforeSend  store checkDuplicate (and the project) just before each create request.
+  // Returns { sent, failed, stopped, lastMessage }, lastMessage being the last failure's text.
+  async function sendEach(session, options) {
+    var config = session.config;
+    var pending = options.list === PENDING_KEY;
+    var result = noResult();
+    var tried = {};
+    var count = 0;
+    while (count < options.max && Date.now() < options.startBy && remaining(session) >= options.minRemainingMs) {
+      var entry = options.candidates().filter(function (e) { return !tried[e.id]; })[0];
+      if (!entry) break;
+      tried[entry.id] = true;
+      count++;
+      var sameAddress = entry.origin === config.origin;
+      if (!sameAddress && entry.args.instanceId) {
+        var refused = otherAddressReason(entry.host);
+        updateEntry(options.list, entry.id, function (e) { e.reason = refused; e.at = new Date().toISOString(); return e; });
+        result.failed++;
+        result.lastMessage = refused;
+        continue;
+      }
+      var item = {
+        id: entry.id, args: entry.args, firstAttempt: entry.firstAttempt,
+        projectId: sameAddress && (pending || entry.args.instanceId) ? entry.projectId : null,
+        checkDuplicate: sameAddress && !!entry.checkDuplicate,
+      };
+      var outcome = await attemptCreate(session, item, options.markBeforeSend ? {
+        beforeSend: function (projectId) {
+          updateEntry(options.list, entry.id, function (e) { e.checkDuplicate = true; e.projectId = projectId; return e; });
+        },
+      } : null);
+      if (outcome.kind === 'created' || outcome.kind === 'duplicate') {
+        removeEntry(options.list, entry.id);
+        result.sent++;
+        continue;
+      }
+      if (outcome.kind === 'pending') {
+        updateEntry(options.list, entry.id, function (e) {
+          // `e` is the stored copy, which beforeSend may already have marked.
+          e.checkDuplicate = !!e.checkDuplicate || !!item.checkDuplicate || outcome.maybeSent;
+          if (outcome.projectId && (pending || e.args.instanceId)) e.projectId = outcome.projectId;
+          return e;
+        });
+        result.stopped = outcome.failure;
+        break;
+      }
+      var reason = outcome.reason || outcome.message;
+      if (pending) {
+        // From the copy read before this send, so without the check beforeSend stored.
+        removeEntry(PENDING_KEY, entry.id);
+        addNotAdded(Object.assign({}, entry, { projectId: outcome.projectId || entry.projectId }), reason, config);
+      } else {
+        updateEntry(NOT_ADDED_KEY, entry.id, function (e) {
+          e.reason = reason;
+          e.at = new Date().toISOString();
+          e.origin = config.origin;
+          e.host = config.host;
+          return e;
+        });
+      }
+      result.failed++;
+      result.lastMessage = outcome.message;
+      if (outcome.auth) break;
+    }
+    return result;
+  }
+
+  // Keeps a new reminder (item: { id, args, firstAttempt }) that didn't become a task: as pending after
+  // a pending outcome, as not added after a failure worth keeping (outcome.keep). Others are dropped.
+  function record(config, item, outcome) {
+    if (outcome.kind === 'pending') addPending(item, outcome, config);
+    else if (outcome.kind === 'failed' && outcome.keep) {
+      addNotAdded(Object.assign({}, item, { projectId: outcome.projectId }), outcome.reason || outcome.message, config);
+    }
+  }
+
+  // Pending reminders saved for `origin`, which is no longer the Vikunja address, move to "not added".
+  function leaveAddress(origin, host) {
+    var keep = [];
+    readList(PENDING_KEY).forEach(function (entry) {
+      if (entry.origin === origin) addNotAdded(entry, addressChangedReason(host), null);
+      else keep.push(entry);
+    });
+    writeJson(PENDING_KEY, keep);
+  }
+
+  // Sends pending reminders for the current address. options.max caps how many are tried.
+  async function send(session, options) {
+    options = options || {};
+    var config = session.config;
+    if (!config || !config.origin || !session.token || session.flushing) return noResult();
+    readList(PENDING_KEY).forEach(function (entry) {
+      if (entry.origin !== config.origin) leaveAddress(entry.origin, entry.host);
+    });
+    if (!pendingFor(config.origin).length || !acquireLock(session)) return noResult();
+    session.flushing = true;
+    try {
+      return await sendEach(session, {
+        list: PENDING_KEY,
+        candidates: function () { return pendingFor(config.origin); },
+        max: options.max || Infinity,
+        startBy: Math.min(session.start + FLUSH_START_LIMIT_MS, session.deadline),
+        minRemainingMs: MIN_REQUEST_MS * 2,
+        markBeforeSend: true,
+      });
+    } finally {
+      session.flushing = false;
+      releaseLock();
+    }
+  }
+
+  // Retries the not-added reminder `id` (the user's Retry), or without an id every one saved for the
+  // current address (after a new token).
+  async function retry(session, id) {
+    var config = session.config;
+    if (!config || !session.token) return noResult();
+    var chosen = readList(NOT_ADDED_KEY).filter(function (entry) { return id ? entry.id === id : entry.origin === config.origin; });
+    return sendEach(session, {
+      list: NOT_ADDED_KEY,
+      candidates: function () { return chosen; },
+      max: Infinity,
+      startBy: id ? Infinity : session.start + FLUSH_START_LIMIT_MS,
+      minRemainingMs: -Infinity,
+      markBeforeSend: false,
+    });
+  }
+
+  // The not-added reminder `id` as { id, title }, or null.
+  function find(id) {
+    var entry = readList(NOT_ADDED_KEY).filter(function (e) { return e.id === id; })[0];
+    return entry ? { id: entry.id, title: titleOf(entry) } : null;
+  }
+
+  function discard(id) {
+    removeEntry(NOT_ADDED_KEY, id);
+  }
+
+  // What the settings page shows: how many reminders are pending for config's address (all of them
+  // without a config) and every not-added reminder.
+  function view(config) {
+    return {
+      pendingCount: config ? pendingFor(config.origin).length : readList(PENDING_KEY).length,
+      notAdded: readList(NOT_ADDED_KEY).map(function (entry) {
+        return {
+          id: entry.id, title: titleOf(entry), due_iso: entry.args && entry.args.due_iso ? entry.args.due_iso : null,
+          projectName: entry.projectName || null, reason: entry.reason, at: entry.at,
+        };
+      }),
+    };
+  }
+
+  return { record: record, send: send, retry: retry, find: find, discard: discard, leaveAddress: leaveAddress, view: view };
+})();
 
 // ---- sources ----
 
@@ -972,7 +1054,7 @@ async function handleSource(request, respond) {
         },
       }],
     });
-    if (configured) await flushPending(bounded(await openSession(start), Date.now() + SOURCE_FLUSH_MS), { max: 1 });
+    if (configured) await reminderOutbox.send(bounded(await openSession(start), Date.now() + SOURCE_FLUSH_MS), { max: 1 });
     return;
   }
   if (request.category !== 'reminders' || request.item !== 'list') {
@@ -997,7 +1079,7 @@ async function handleSource(request, respond) {
     return;
   }
   respond.data({ validUntilMs: Date.now() + 60 * 1000, instances: listInstances(session.config, projects) });
-  if (fetched.ok) await flushPending(bounded(session, Date.now() + SOURCE_FLUSH_MS));
+  if (fetched.ok) await reminderOutbox.send(bounded(session, Date.now() + SOURCE_FLUSH_MS));
 }
 
 // The same session, with an earlier deadline for everything it still does.
@@ -1027,11 +1109,13 @@ async function buildState(session, options) {
   var excluded = excludedIds(config);
   var defaultId = config && config.defaultProjectId ? config.defaultProjectId : null;
   var host = options.host !== undefined ? options.host : (config ? config.host : null);
+  var permission = host ? await permissionState(host) : null;
+  var outbox = reminderOutbox.view(config);
   var state = {
     address: config ? config.address || null : null,
     apiBase: config ? config.apiBase || null : null,
     insecure: !!(config && config.apiBase && /^http:/i.test(config.apiBase)),
-    permission: host ? await permissionState(host) : null,
+    permission: permission,
     host: host || null,
     tokenSaved: !!token,
     username: token && config ? config.username || null : null,
@@ -1041,13 +1125,8 @@ async function buildState(session, options) {
     projects: (token && projects ? projects : []).map(function (project) {
       return { id: project.id, name: project.name, offered: excluded.indexOf(project.id) === -1, isDefault: project.id === defaultId };
     }),
-    pendingCount: config ? pendingForOrigin(config.origin).length : readList(PENDING_KEY).length,
-    notAdded: readList(NOT_ADDED_KEY).map(function (entry) {
-      return {
-        id: entry.id, title: reminderTitleOf(entry), due_iso: entry.args && entry.args.due_iso ? entry.args.due_iso : null,
-        projectName: entry.projectName || null, reason: entry.reason, at: entry.at,
-      };
-    }),
+    pendingCount: outbox.pendingCount,
+    notAdded: outbox.notAdded,
   };
   return { state: state, error: error };
 }
@@ -1083,7 +1162,7 @@ async function handleSave(message, start) {
   var originChanged = !!(old && old.origin && old.origin !== found.origin);
   if (originChanged) {
     await deleteToken();
-    movePendingToNotAdded(old.origin, addressChangedReason(old.host));
+    reminderOutbox.leaveAddress(old.origin, old.host);
     localStorage.removeItem(EXCLUDED_KEY);
     localStorage.removeItem(PROJECTS_KEY);
   }
@@ -1129,9 +1208,9 @@ async function handleSave(message, start) {
 
   session = await openSession(start);
   var text = 'Connected to ' + versionText + ' as ' + (user.value.username || 'your user') + '.';
-  var retried = await retryNotAdded(session);
-  if (retried.added) text += ' Added ' + countText(retried.added, 'reminder that was', 'reminders that were') + ' not added before.';
-  var flushed = await flushPending(session);
+  var retried = await reminderOutbox.retry(session);
+  if (retried.sent) text += ' Added ' + countText(retried.sent, 'reminder that was', 'reminders that were') + ' not added before.';
+  var flushed = await reminderOutbox.send(session);
   if (flushed.sent) text += ' ' + sentText(flushed);
   return reply(session, true, text, null, { live: true });
 }
@@ -1165,7 +1244,7 @@ async function handleConfig(message, start) {
   var type = message && message.type;
   if (type === 'getState') {
     var session = await openSession(start);
-    var flushed = await flushPending(session);
+    var flushed = await reminderOutbox.send(session);
     return reply(session, true, sentText(flushed) || null, null, { live: true });
   }
   if (type === 'save') return handleSave(message, start);
@@ -1185,9 +1264,9 @@ async function handleConfig(message, start) {
   if (type === 'sendNow') {
     var now = await openSession(start);
     if (!now.config || !now.token) return reply(now, false, null, 'Connect Vikunja first: enter your address and an API token.');
-    if (!pendingForOrigin(now.config.origin).length) return reply(now, true, 'No reminders are pending.', null);
-    var sent = await flushPending(now);
-    var left = pendingForOrigin(now.config.origin).length;
+    if (!reminderOutbox.view(now.config).pendingCount) return reply(now, true, 'No reminders are pending.', null);
+    var sent = await reminderOutbox.send(now);
+    var left = reminderOutbox.view(now.config).pendingCount;
     var error = sent.stopped ? sent.stopped.text : null;
     var text = sentText(sent) || null;
     if (sent.failed) text = (text ? text + ' ' : '') + countText(sent.failed, 'reminder', 'reminders') + ' could not be added; see "Not added".';
@@ -1195,16 +1274,16 @@ async function handleConfig(message, start) {
     return reply(now, !error, text, error);
   }
   if (type === 'retry' || type === 'discard') {
-    var target = readList(NOT_ADDED_KEY).filter(function (entry) { return entry.id === message.id; })[0];
+    var target = reminderOutbox.find(message.id);
     if (!target) return reply(null, false, null, 'That reminder is no longer in the list.');
     if (type === 'discard') {
-      removeEntry(NOT_ADDED_KEY, target.id);
-      return reply(null, true, 'Discarded “' + reminderTitleOf(target) + '”.', null);
+      reminderOutbox.discard(target.id);
+      return reply(null, true, 'Discarded “' + target.title + '”.', null);
     }
     var retrySession = await openSession(start);
     if (!retrySession.config || !retrySession.token) return reply(retrySession, false, null, 'Connect Vikunja first: enter your address and an API token.');
-    var retried = await retryNotAdded(retrySession, target.id);
-    if (retried.added) return reply(retrySession, true, 'Added “' + reminderTitleOf(target) + '”.', null);
+    var retried = await reminderOutbox.retry(retrySession, target.id);
+    if (retried.sent) return reply(retrySession, true, 'Added “' + target.title + '”.', null);
     if (retried.stopped) return reply(retrySession, false, null, retried.stopped.text);
     return reply(retrySession, false, null, retried.lastMessage || 'Vikunja did not add it.');
   }

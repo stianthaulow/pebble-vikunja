@@ -276,3 +276,23 @@ test('a pending reminder for the default project keeps the project its create re
   await env.create({ title: 'X' });
   assert.deepEqual(env.pending().map((e) => [e.projectId, e.checkDuplicate, e.args]), [[2, true, { title: 'X' }]]);
 });
+
+test('a storage failure just before a pending reminder is sent keeps it pending, with the duplicate check on', async () => {
+  class Flaky extends Map {
+    set(key, value) {
+      if (key === 'vikunja.pending.v1' && this.failNext) {
+        this.failNext = false;
+        throw new Error('quota exceeded');
+      }
+      return super.set(key, value);
+    }
+  }
+  const env = await connected({ local: new Flaky() });
+  setPending(env, [pendingEntry(env, 'p1', '3')]);
+  env.local.failNext = true;
+  const reply = await env.fresh().config({ type: 'sendNow' });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, UNREACHABLE_TEXT);
+  assert.equal(env.server.created().length, 0);
+  assert.deepEqual(env.pending().map((e) => [e.id, e.checkDuplicate]), [['q-p1', true]]);
+});

@@ -125,7 +125,7 @@ test('sendNow with sent, failed and still pending reminders reports each', async
   assert.deepEqual(env.pending().map((e) => [e.args.title, e.checkDuplicate]), [['c', true], ['d', false]]);
   assert.deepEqual(env.notAdded(), [{
     id: 'q-b', origin: ORIGIN, host: HOST, args: { title: 'b', instanceId: '4' }, projectId: 4,
-    projectName: 'Home / Shopping', checkDuplicate: false, firstAttempt: start + 60 * 1000,
+    projectName: 'Home / Shopping', checkDuplicate: true, firstAttempt: start + 60 * 1000,
     reason: 'The project no longer exists in Vikunja.', at: new Date(env.clock.now).toISOString(),
   }]);
   assert.deepEqual(reply.state.notAdded.map((e) => [e.title, e.projectName]), [['b', 'Home / Shopping']]);
@@ -141,7 +141,7 @@ test('sendNow that runs out of time says how many are still pending', async () =
   assert.equal(reply.error, 'Ran out of time; 1 reminder is still pending. Press Send now again.');
 });
 
-test('a pending reminder Vikunja refuses (400) moves to "not added", without the duplicate check its request marked', async () => {
+test('a pending reminder Vikunja refuses (400) moves to "not added", with the duplicate check its request marked', async () => {
   const env = await connected();
   setPending(env, [pendingEntry(env, 'p1', '3')]);
   env.server.override = (req) => (req.method === 'PUT' ? response(400, { message: 'Task title cannot be empty.' }) : undefined);
@@ -151,7 +151,25 @@ test('a pending reminder Vikunja refuses (400) moves to "not added", without the
   assert.equal(reply.error, null);
   assert.deepEqual(env.pending(), []);
   assert.deepEqual(env.notAdded().map((e) => [e.id, e.reason, e.checkDuplicate, e.projectName]),
-    [['q-p1', 'Vikunja refused the task: Task title cannot be empty.', false, 'Home']]);
+    [['q-p1', 'Vikunja refused the task: Task title cannot be empty.', true, 'Home']]);
+});
+
+test('a pending reminder that moves to "not added" after its request was sent is checked for on retry', async () => {
+  const env = await connected();
+  setPending(env, [pendingEntry(env, 'p1', '3')]);
+  // Vikunja creates the task but answers with an error.
+  env.server.override = (req) => {
+    if (req.method !== 'PUT') return undefined;
+    env.server.tasks.push({ id: 61, title: 'p1', project_id: 3, created: new Date(req.at).toISOString() });
+    return response(500, { message: 'Internal error' });
+  };
+  await env.fresh().config({ type: 'sendNow' });
+  assert.deepEqual(env.notAdded().map((e) => [e.id, e.checkDuplicate]), [['q-p1', true]]);
+  env.server.override = null;
+  const reply = await env.fresh().config({ type: 'retry', id: 'q-p1' });
+  assert.equal(reply.ok, true, reply.error);
+  assert.equal(reply.message, 'Added “p1”.');
+  assert.equal(env.server.created().length, 1);
 });
 
 test('sendNow before connecting asks to connect', async () => {

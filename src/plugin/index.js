@@ -754,8 +754,8 @@ async function handleCreate(rawArgs, respond) {
 // - Never twice. checkDuplicate (look for the task in Vikunja before creating it) turns on once a
 //   create request may have reached Vikunja (see pendingOutcome), and is stored just before each
 //   create request in case the call ends mid-request. Once on it stays on,
-//   except: a not-added reminder from another address is sent without the check, and a pending
-//   reminder that moves to "not added" after a refusal keeps only the check it had before that send.
+//   also when a pending reminder moves to "not added", except: a not-added reminder from another
+//   address is sent without the check.
 // - The project: a pending reminder keeps the project its create request went to. A not-added
 //   reminder for the default project stores none and looks the default up again on every attempt.
 // - Never to another address. Pending reminders for another address move to "not added" (when the
@@ -903,9 +903,13 @@ var reminderOutbox = (function () {
       }
       var reason = outcome.reason || outcome.message;
       if (pending) {
-        // From the copy read before this send, so without the check beforeSend stored.
+        // The stored copy carries the check beforeSend stored; the copy read before this send doesn't.
+        var stored = readList(PENDING_KEY).filter(function (e) { return e.id === entry.id; })[0] || entry;
         removeEntry(PENDING_KEY, entry.id);
-        addNotAdded(Object.assign({}, entry, { projectId: outcome.projectId || entry.projectId }), reason, config);
+        addNotAdded(Object.assign({}, entry, {
+          projectId: outcome.projectId || entry.projectId,
+          checkDuplicate: !!stored.checkDuplicate || !!outcome.maybeSent,
+        }), reason, config);
       } else {
         updateEntry(NOT_ADDED_KEY, entry.id, function (e) {
           e.reason = reason;

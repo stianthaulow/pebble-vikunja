@@ -364,7 +364,7 @@ test('sendNow with no time left for a create request stops with the timeout text
   assert.equal(sent.message, 'Sent 2 pending reminders.');
   assert.equal(sent.error, TIMEOUT_TEXT);
   assert.deepEqual(env.server.created().map((q) => q.body.title), ['a', 'b']);
-  assert.deepEqual(env.pending().map((e) => [e.args.title, e.checkDuplicate, e.projectId]), [['c', true, 2]]);
+  assert.deepEqual(env.pending().map((e) => [e.args.title, e.checkDuplicate, e.projectId]), [['c', true, null]]);
 });
 
 test('retry with a rejected token says so and remembers it', async () => {

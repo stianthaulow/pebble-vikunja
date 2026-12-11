@@ -635,7 +635,9 @@ async function attemptCreate(session, item, hooks) {
       // Vikunja stores `created` in whole seconds, so the attempt time is rounded down. The title goes in
       // `s`, never in `filter`: quotes or & in a title break the filter parser.
       var since = new Date(Math.floor((item.firstAttempt || Date.now()) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      var filter = 'project = ' + projectId + " && created >= '" + since + "'";
+      // A reminder for the default project is looked for in every project: an earlier attempt may have
+      // gone to a default that has changed since.
+      var filter = (usedDefault ? '' : 'project = ' + projectId + ' && ') + "created >= '" + since + "'";
       // Only a 401 means the token was rejected; any other error answer skips the check.
       var found = await request(session, 'GET', '/tasks?s=' + encodeURIComponent(args.title) + '&filter=' + encodeURIComponent(filter) +
         '&per_page=' + PER_PAGE, { authStatuses: [401] });
@@ -643,7 +645,7 @@ async function attemptCreate(session, item, hooks) {
       if (!found.ok && found.failure === 'network') return pendingOutcome(found, projectId, false);
       if (found.ok && Array.isArray(found.value)) {
         var exists = found.value.some(function (task) {
-          return task && task.title === args.title && (task.project_id === undefined || task.project_id === projectId);
+          return task && task.title === args.title && (usedDefault || task.project_id === undefined || task.project_id === projectId);
         });
         if (exists) return { kind: 'duplicate', projectId: projectId };
       }
@@ -744,7 +746,8 @@ async function handleCreate(rawArgs, respond) {
 // The reminder outbox keeps the Index reminders that are not tasks yet, in two lists that only this
 // section reads or writes:
 //   pending reminders (PENDING_KEY): Vikunja could not be reached. Sent on later calls.
-//     { id, origin, host, args, projectId, firstAttempt, checkDuplicate }
+//     { id, origin, host, args, projectId, firstAttempt, checkDuplicate }; projectId is null for the
+//     default project, as in not-added reminders.
 //   not-added reminders (NOT_ADDED_KEY): Vikunja or the setup said no. Sent only when the user retries
 //     one, or for the current address after a new token is saved.
 //     { id, origin, host, args, projectId, projectName, checkDuplicate, firstAttempt, reason, at }
@@ -756,8 +759,8 @@ async function handleCreate(rawArgs, respond) {
 //   create request in case the call ends mid-request. Once on it stays on,
 //   also when a pending reminder moves to "not added", except: a not-added reminder from another
 //   address is sent without the check.
-// - The project: a pending reminder keeps the project its create request went to. A not-added
-//   reminder for the default project stores none and looks the default up again on every attempt.
+// - The project: a reminder for the default project stores none and looks the default up again on
+//   every attempt; its duplicate check looks in every project, since the default may have changed.
 // - Never to another address. Pending reminders for another address move to "not added" (when the
 //   address is saved, and before every send). A not-added reminder for a named project on another
 //   address is never sent: the same id is a different project there. One for the default project
@@ -807,7 +810,7 @@ var reminderOutbox = (function () {
       origin: config.origin,
       host: config.host,
       args: item.args,
-      projectId: outcome.projectId || item.projectId || null,
+      projectId: item.args.instanceId ? outcome.projectId || item.projectId || null : null,
       firstAttempt: item.firstAttempt,
       checkDuplicate: !!item.checkDuplicate || outcome.maybeSent,
     });
@@ -874,14 +877,14 @@ var reminderOutbox = (function () {
       }
       var item = {
         id: entry.id, args: entry.args, firstAttempt: entry.firstAttempt,
-        projectId: sameAddress && (pending || entry.args.instanceId) ? entry.projectId : null,
+        projectId: sameAddress && entry.args.instanceId ? entry.projectId : null,
         checkDuplicate: sameAddress && !!entry.checkDuplicate,
       };
       var outcome = await attemptCreate(session, item, {
         beforeSend: function (projectId) {
           updateEntry(options.list, entry.id, function (e) {
             e.checkDuplicate = true;
-            if (pending || e.args.instanceId) e.projectId = projectId;
+            if (e.args.instanceId) e.projectId = projectId;
             return e;
           });
         },
@@ -895,7 +898,7 @@ var reminderOutbox = (function () {
         updateEntry(options.list, entry.id, function (e) {
           // `e` is the stored copy, which beforeSend may already have marked.
           e.checkDuplicate = !!e.checkDuplicate || !!item.checkDuplicate || outcome.maybeSent;
-          if (outcome.projectId && (pending || e.args.instanceId)) e.projectId = outcome.projectId;
+          if (outcome.projectId && e.args.instanceId) e.projectId = outcome.projectId;
           return e;
         });
         result.stopped = outcome.failure;

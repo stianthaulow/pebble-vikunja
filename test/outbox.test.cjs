@@ -67,12 +67,28 @@ test('pending reminders are sent oldest first, whatever order they are stored in
   assert.deepEqual(env.server.created().map((q) => q.body.title), ['a', 'b', 'c']);
 });
 
-test('a pending reminder for the default project goes to the project its create request was sent to', async () => {
+test('a pending reminder for the default project goes to the current default project', async () => {
   const env = await connected();
   setPending(env, [pendingEntry(env, 'd', null, { projectId: 2 })]);
   env.server.user.settings.default_project_id = 3;
   await env.fresh().config({ type: 'sendNow' });
-  assert.deepEqual(paths(env), ['PUT /api/v1/projects/2/tasks']);
+  assert.deepEqual(paths(env), ['GET /api/v1/user', 'PUT /api/v1/projects/3/tasks']);
+});
+
+test('the duplicate check of a default-project reminder finds the task in a previous default project', async () => {
+  const env = await connected();
+  env.server.override = (req) => (req.method === 'PUT' ? 'hang' : undefined);
+  await env.create({ title: 'X' });
+  // The create request reached Vikunja, in the default project at the time.
+  env.server.tasks.push({ id: 62, title: 'X', project_id: 2, created: new Date(env.clock.now).toISOString() });
+  env.server.override = null;
+  env.server.user.settings.default_project_id = 3;
+  env.server.requests.length = 0;
+  await env.fresh().config({ type: 'sendNow' });
+  assert.equal(env.server.created().length, 0);
+  assert.deepEqual(env.pending(), []);
+  const check = new URL(env.server.requests.find((q) => q.url.includes('/tasks?')).url);
+  assert.equal(check.searchParams.get('filter'), "created >= '2026-12-11T12:00:00Z'");
 });
 
 test('a flush moves pending reminders for other addresses to "not added", grouped by address', async () => {
@@ -309,11 +325,11 @@ test('a reminder created without a token is kept in "not added" with its project
     [[ORIGIN, HOST, 4, 'Home / Shopping', false, env.clock.now, 'No API token was saved.']]);
 });
 
-test('a pending reminder for the default project keeps the project its create request went to', async () => {
+test('a pending reminder for the default project stores no project', async () => {
   const env = await connected();
   env.server.override = (req) => (req.method === 'PUT' ? 'hang' : undefined);
   await env.create({ title: 'X' });
-  assert.deepEqual(env.pending().map((e) => [e.projectId, e.checkDuplicate, e.args]), [[2, true, { title: 'X' }]]);
+  assert.deepEqual(env.pending().map((e) => [e.projectId, e.checkDuplicate, e.args]), [[null, true, { title: 'X' }]]);
 });
 
 test('a storage failure just before a pending reminder is sent keeps it pending, with the duplicate check on', async () => {

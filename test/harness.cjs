@@ -138,10 +138,10 @@ function route(server, req) {
   if (p === '/tasks' && req.method === 'GET') {
     const filter = u.searchParams.get('filter') || '';
     const s = u.searchParams.get('s') || '';
-    const fm = /^project = (\d+) && created >= '([^']+)'$/.exec(filter);
+    const fm = /^(?:project = (\d+) && )?created >= '([^']+)'$/.exec(filter);
     if (!fm) return response(400, { code: 4024, message: 'Invalid filter' });
     const since = Date.parse(fm[2]);
-    const list = server.tasks.filter((t) => t.project_id === Number(fm[1]) && Date.parse(t.created) >= since && t.title.toLowerCase().includes(s.toLowerCase()));
+    const list = server.tasks.filter((t) => (!fm[1] || t.project_id === Number(fm[1])) && Date.parse(t.created) >= since && t.title.toLowerCase().includes(s.toLowerCase()));
     return response(200, list);
   }
   return response(404, { message: 'Not found' });

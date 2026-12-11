@@ -191,9 +191,10 @@ function notAllowedPendingText(host) {
   return 'Vikunja isn\'t allowed yet; saved on the phone. Allow ' + host + ' for the Vikunja plugin in the Pebble app and it will be added.';
 }
 
-function networkText(error, host) {
-  if (error && error.kind === 'notAllowed') return notAllowedText(host);
-  if (error && (error.kind === 'timeout' || error.kind === 'budget')) return timeoutText(host);
+// kind: how a request failed ('timeout', 'notAllowed', 'unreachable' or 'budget').
+function networkText(kind, host) {
+  if (kind === 'notAllowed') return notAllowedText(host);
+  if (kind === 'timeout' || kind === 'budget') return timeoutText(host);
   return unreachableText(host);
 }
 
@@ -353,26 +354,54 @@ function remaining(session) {
   return session.deadline - Date.now();
 }
 
-// An authenticated request to the saved instance. maxMs caps the timeout below the 8-second default.
-async function api(session, method, path, body, maxMs) {
+// ---- Vikunja client ----
+//
+// Every authenticated request to the saved instance goes through here. It resolves, never rejects, to
+//   { ok: true, value, status, totalPages }  value is the parsed body (undefined when it isn't JSON), or
+//   { ok: false, failure, text, status?, kind?, data? }
+// where failure is 'auth' (the token was rejected, or there is none for this address), 'network' (no
+// answer; kind is 'timeout', 'notAllowed', 'unreachable' or 'budget') or 'http' (any other non-2xx;
+// data is the body). text is the message for the user. The client remembers a rejected token (so
+// reminders/configured reports false) and forgets it again on the next success. A session with
+// `trial` set (a token being tried before it is saved) never records a rejection.
+
+// options: { body, maxMs (caps the 8-second timeout), authStatuses (the statuses that mean the token
+// was rejected; default 401 and 403) }.
+async function request(session, method, path, options) {
+  options = options || {};
   var config = session.config;
-  if (!config || !config.apiBase || !session.token || originOf(config.apiBase) !== config.origin) {
-    var missing = new Error('No token for this address');
-    missing.kind = 'noToken';
-    throw missing;
+  if (!config || !config.apiBase || !session.token || originOf(config.apiBase) !== config.origin) return rejected(session);
+  var maxMs = options.maxMs === undefined ? REQUEST_TIMEOUT_MS : options.maxMs;
+  var timeoutMs = Math.min(maxMs, REQUEST_TIMEOUT_MS, remaining(session));
+  var result;
+  try {
+    result = await httpRequest(method, config.apiBase + path, { token: session.token, body: options.body, timeoutMs: timeoutMs });
+  } catch (error) {
+    return networkFailure(session, error.kind);
   }
-  var timeoutMs = Math.min(maxMs === undefined ? REQUEST_TIMEOUT_MS : maxMs, REQUEST_TIMEOUT_MS, remaining(session));
-  var result = await httpRequest(method, config.apiBase + path, { token: session.token, body: body, timeoutMs: timeoutMs });
-  if (result.status >= 200 && result.status < 300 && config.authFailed) {
-    config.authFailed = false;
-    saveConfig(config);
-    refreshSources(['reminders/configured', 'reminders/list']);
+  if (result.status >= 200 && result.status < 300) {
+    if (config.authFailed) {
+      config.authFailed = false;
+      saveConfig(config);
+      refreshSources(['reminders/configured', 'reminders/list']);
+    }
+    return { ok: true, value: result.data, status: result.status, totalPages: result.totalPages };
   }
-  return result;
+  if ((options.authStatuses || [401, 403]).indexOf(result.status) !== -1) return rejected(session);
+  return httpFailure(result.status, result.data);
 }
 
-function isAuthStatus(status) {
-  return status === 401 || status === 403;
+function rejected(session) {
+  if (!session.trial) markAuthFailed(session);
+  return { ok: false, failure: 'auth', text: TOKEN_REJECTED_TEXT };
+}
+
+function networkFailure(session, kind) {
+  return { ok: false, failure: 'network', kind: kind, text: networkText(kind, session.config.host) };
+}
+
+function httpFailure(status, data) {
+  return { ok: false, failure: 'http', status: status, data: data, text: 'Vikunja answered with error ' + status + '.' };
 }
 
 // Remembers a rejected token, so reminders/configured reports false until a new one is saved.
@@ -384,6 +413,43 @@ function markAuthFailed(session) {
   session.config = config;
   refreshSources(['reminders/configured', 'reminders/list']);
 }
+
+// The user's name and default project, saved to the config. value: { username, defaultProjectId }.
+async function fetchUser(session) {
+  var result = await request(session, 'GET', '/user');
+  if (!result.ok) return result;
+  var user = result.value;
+  if (!user) return httpFailure(result.status, user);
+  var defaultId = user.settings && typeof user.settings.default_project_id === 'number' ? user.settings.default_project_id : 0;
+  var config = loadConfig();
+  if (config && config.origin === session.config.origin) {
+    config.username = user.username || null;
+    config.defaultProjectId = defaultId > 0 ? defaultId : null;
+    saveConfig(config);
+    session.config = config;
+  }
+  return { ok: true, value: { username: user.username || null, defaultProjectId: defaultId > 0 ? defaultId : null } };
+}
+
+// All projects, page by page, saved as the last list read. value: [{ id, name }]. Archived ones are
+// fetched too so a child of an archived parent is left out and nested names stay complete. `until`
+// (epoch ms) bounds all pages together; the default is the call's deadline.
+async function fetchProjects(session, until) {
+  if (until === undefined) until = session.deadline;
+  var raw = [];
+  for (var page = 1; page <= MAX_PAGES; page++) {
+    var result = await request(session, 'GET', '/projects?is_archived=true&per_page=' + PER_PAGE + '&page=' + page, { maxMs: until - Date.now() });
+    if (!result.ok) return result;
+    var items = Array.isArray(result.value) ? result.value : [];
+    raw = raw.concat(items);
+    if (result.totalPages !== null ? page >= result.totalPages : items.length < PER_PAGE) break;
+  }
+  var projects = shapeProjects(raw);
+  writeJson(PROJECTS_KEY, { origin: session.config.origin, at: Date.now(), projects: projects });
+  return { ok: true, value: projects };
+}
+
+// ---- address discovery ----
 
 // GET /info at base (".../api/v1"). Resolves to { version, frontendUrl, apiBase } or null when no
 // Vikunja answers there.
@@ -409,7 +475,7 @@ async function discover(parsed, deadline) {
     try {
       info = await fetchInfo(bases[i], Math.min(REQUEST_TIMEOUT_MS, deadline - Date.now()));
     } catch (error) {
-      return { error: networkText(error, parsed.host), kind: error.kind };
+      return { error: networkText(error.kind, parsed.host), kind: error.kind };
     }
     if (info) {
       var found = parseAddress(info.apiBase);
@@ -463,47 +529,12 @@ function shapeProjects(raw) {
   return out;
 }
 
-// All projects, page by page. Archived ones are fetched too so a child of an archived parent is left out
-// and nested names stay complete. `until` (epoch ms) bounds all pages together; the default is the call's
-// deadline. Throws network errors; returns { status } on an HTTP error.
-async function fetchProjects(session, until) {
-  if (until === undefined) until = session.deadline;
-  var raw = [];
-  for (var page = 1; page <= MAX_PAGES; page++) {
-    var result = await api(session, 'GET', '/projects?is_archived=true&per_page=' + PER_PAGE + '&page=' + page, undefined, until - Date.now());
-    if (result.status < 200 || result.status >= 300) return { status: result.status, data: result.data };
-    var items = Array.isArray(result.data) ? result.data : [];
-    raw = raw.concat(items);
-    if (result.totalPages !== null ? page >= result.totalPages : items.length < PER_PAGE) break;
-  }
-  var projects = shapeProjects(raw);
-  writeJson(PROJECTS_KEY, { origin: session.config.origin, at: Date.now(), projects: projects });
-  return { projects: projects };
-}
-
-async function fetchUser(session, maxMs) {
-  var result = await api(session, 'GET', '/user', undefined, maxMs);
-  if (result.status < 200 || result.status >= 300 || !result.data) return { status: result.status, data: result.data };
-  var user = result.data;
-  var defaultId = user.settings && typeof user.settings.default_project_id === 'number' ? user.settings.default_project_id : 0;
-  var config = loadConfig();
-  if (config && config.origin === session.config.origin) {
-    config.username = user.username || null;
-    config.defaultProjectId = defaultId > 0 ? defaultId : null;
-    saveConfig(config);
-    session.config = config;
-  }
-  return { username: user.username || null, defaultProjectId: defaultId > 0 ? defaultId : null };
-}
-
 async function projectName(session, id) {
   var cached = cachedProjectName(session.config, id);
   if (cached) return cached;
-  try {
-    var result = await api(session, 'GET', '/projects/' + id, undefined, PROJECT_NAME_BUDGET_MS);
-    if (result.status >= 200 && result.status < 300 && result.data && result.data.title) return String(result.data.title);
-  } catch (e) {}
-  return 'project ' + id;
+  // Only a name for the reply: a rejection here doesn't count against the token.
+  var result = await request(session, 'GET', '/projects/' + id, { maxMs: PROJECT_NAME_BUDGET_MS, authStatuses: [] });
+  return result.ok && result.value && result.value.title ? String(result.value.title) : 'project ' + id;
 }
 
 // ---- create_reminder ----
@@ -565,68 +596,65 @@ function authFailure() {
   return { kind: 'failed', code: 'AUTH_REQUIRED', message: TOKEN_REJECTED_TEXT, reason: 'Vikunja rejected the API token.', keep: true, auth: true };
 }
 
-function pendingOutcome(error, projectId, sent) {
+// failure: the client's network failure.
+function pendingOutcome(failure, projectId, sent) {
   return {
-    kind: 'pending', projectId: projectId, notAllowed: error.kind === 'notAllowed',
+    kind: 'pending', projectId: projectId, notAllowed: failure.kind === 'notAllowed',
     // Once the create request has started, any failure but a refusal by the Pebble app (which blocks it
-    // before it leaves the phone) may still have created the task, so the next attempt checks first.
-    maybeSent: !!sent && error.kind !== 'notAllowed' && error.kind !== 'budget',
-    error: error,
+    // before it leaves the phone) or a request never started for lack of time may still have created
+    // the task, so the next attempt checks first.
+    maybeSent: !!sent && failure.kind !== 'notAllowed' && failure.kind !== 'budget',
+    failure: failure,
   };
 }
 
 // Tries to turn one reminder into a task. item: { args, projectId?, checkDuplicate?, firstAttempt }.
-// hooks.beforeSend runs just before the create request is sent. Never throws.
+// hooks.beforeSend runs just before the create request is sent. Every Vikunja failure becomes an
+// outcome; a rejected token (outcome.auth) is already remembered by the client.
 async function attemptCreate(session, item, hooks) {
   var args = item.args;
   var projectId = item.projectId || (args.instanceId ? Number(args.instanceId) : null);
   var usedDefault = !args.instanceId;
-  try {
-    if (!projectId) {
-      var user = await fetchUser(session);
-      if (isAuthStatus(user.status)) return authFailure();
-      if (user.status) return statusFailure(user.status, user.data, null, usedDefault);
-      if (!user.defaultProjectId) {
-        return { kind: 'failed', code: 'UNKNOWN', message: NO_DEFAULT_TEXT, reason: 'No default project is set in Vikunja.', keep: true };
-      }
-      projectId = user.defaultProjectId;
+  if (!projectId) {
+    var user = await fetchUser(session);
+    if (!user.ok) {
+      if (user.failure === 'auth') return authFailure();
+      if (user.failure === 'network') return pendingOutcome(user, null, false);
+      return statusFailure(user.status, user.data, null, usedDefault);
     }
-
-    if (item.checkDuplicate) {
-      // Vikunja stores `created` in whole seconds, so the attempt time is rounded down. The title goes in
-      // `s`, never in `filter`: quotes or & in a title break the filter parser.
-      var since = new Date(Math.floor((item.firstAttempt || Date.now()) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-      var filter = 'project = ' + projectId + " && created >= '" + since + "'";
-      var found = await api(session, 'GET', '/tasks?s=' + encodeURIComponent(args.title) + '&filter=' + encodeURIComponent(filter) +
-        '&per_page=' + PER_PAGE);
-      if (found.status === 401) return authFailure();
-      if (found.status >= 200 && found.status < 300 && Array.isArray(found.data)) {
-        var exists = found.data.some(function (task) {
-          return task && task.title === args.title && (task.project_id === undefined || task.project_id === projectId);
-        });
-        if (exists) return { kind: 'duplicate', projectId: projectId };
-      }
+    if (!user.value.defaultProjectId) {
+      return { kind: 'failed', code: 'UNKNOWN', message: NO_DEFAULT_TEXT, reason: 'No default project is set in Vikunja.', keep: true };
     }
-  } catch (error) {
-    if (error.kind === 'noToken') return authFailure();
-    return pendingOutcome(error, projectId, false);
+    projectId = user.value.defaultProjectId;
   }
 
-  var result;
-  try {
-    if (hooks && hooks.beforeSend) hooks.beforeSend(projectId);
-    result = await api(session, 'PUT', '/projects/' + projectId + '/tasks', taskBody(args));
-  } catch (error) {
-    if (error.kind === 'noToken') return authFailure();
-    return pendingOutcome(error, projectId, error.kind !== 'budget');
+  if (item.checkDuplicate) {
+    // Vikunja stores `created` in whole seconds, so the attempt time is rounded down. The title goes in
+    // `s`, never in `filter`: quotes or & in a title break the filter parser.
+    var since = new Date(Math.floor((item.firstAttempt || Date.now()) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    var filter = 'project = ' + projectId + " && created >= '" + since + "'";
+    // Only a 401 means the token was rejected; any other error answer skips the check.
+    var found = await request(session, 'GET', '/tasks?s=' + encodeURIComponent(args.title) + '&filter=' + encodeURIComponent(filter) +
+      '&per_page=' + PER_PAGE, { authStatuses: [401] });
+    if (!found.ok && found.failure === 'auth') return authFailure();
+    if (!found.ok && found.failure === 'network') return pendingOutcome(found, projectId, false);
+    if (found.ok && Array.isArray(found.value)) {
+      var exists = found.value.some(function (task) {
+        return task && task.title === args.title && (task.project_id === undefined || task.project_id === projectId);
+      });
+      if (exists) return { kind: 'duplicate', projectId: projectId };
+    }
   }
-  if (result.status >= 200 && result.status < 300) {
-    return { kind: 'created', projectId: projectId, task: result.data || {} };
-  }
-  if (result.status === 401) return authFailure();
+
+  if (hooks && hooks.beforeSend) hooks.beforeSend(projectId);
+  // A 403 here means the project is gone or closed to this user, not a rejected token.
+  var result = await request(session, 'PUT', '/projects/' + projectId + '/tasks', { body: taskBody(args), authStatuses: [401] });
+  if (result.ok) return { kind: 'created', projectId: projectId, task: result.value || {} };
+  if (result.failure === 'auth') return authFailure();
+  if (result.failure === 'network') return pendingOutcome(result, projectId, true);
   if (result.status === 502 || result.status === 503 || result.status === 504) {
-    var gateway = netError(result.status === 504 ? 'timeout' : 'unreachable');
-    return pendingOutcome(gateway, projectId, true);
+    // A proxy in front of Vikunja: the request may have reached it.
+    return pendingOutcome(networkFailure(session, result.status === 504 ? 'timeout' : 'unreachable'), projectId, true);
   }
   return statusFailure(result.status, result.data, projectId, usedDefault);
 }
@@ -648,7 +676,6 @@ function statusFailure(status, data, projectId, usedDefault) {
       reason: 'The project no longer exists in Vikunja' + (status === 403 ? ' or you can no longer add tasks to it' : '') + '.',
     };
   }
-  if (status === 403) return authFailure();
   if (status === 400 || status === 422) {
     return { kind: 'failed', code: 'INVALID_ARGS', keep: false, message: 'Vikunja refused the task' + (detail ? ': ' + detail : '.') };
   }
@@ -736,7 +763,7 @@ function releaseFlushLock() {
 
 // Sends pending reminders oldest first while the call has time left. Stops at the first one that
 // can't reach Vikunja. options.max caps how many are tried. Returns { sent, failed, stopped } where
-// stopped is the network error, if any.
+// stopped is the client's network failure, if any.
 async function flushPending(session, options) {
   options = options || {};
   var result = { sent: 0, failed: 0, stopped: null };
@@ -777,16 +804,13 @@ async function flushPending(session, options) {
           if (outcome.projectId) entry.projectId = outcome.projectId;
           return entry;
         });
-        result.stopped = outcome.error;
+        result.stopped = outcome.failure;
         break;
       }
       removeEntry(PENDING_KEY, next.id);
       addNotAdded(Object.assign({}, next, { projectId: outcome.projectId || next.projectId }), outcome.reason || outcome.message, config);
       result.failed++;
-      if (outcome.auth) {
-        markAuthFailed(session);
-        break;
-      }
+      if (outcome.auth) break;
     }
   } finally {
     session.flushing = false;
@@ -832,7 +856,7 @@ async function retryNotAdded(session, onlyId) {
       continue;
     }
     if (outcome.kind === 'pending') {
-      result.stopped = outcome.error;
+      result.stopped = outcome.failure;
       // Kept here for another retry, which first checks whether this attempt created the task.
       updateEntry(NOT_ADDED_KEY, entry.id, function (e) {
         e.checkDuplicate = !!e.checkDuplicate || outcome.maybeSent;
@@ -850,10 +874,7 @@ async function retryNotAdded(session, onlyId) {
     });
     result.failed++;
     result.lastMessage = outcome.message;
-    if (outcome.auth) {
-      markAuthFailed(session);
-      break;
-    }
+    if (outcome.auth) break;
   }
   return result;
 }
@@ -899,7 +920,6 @@ async function handleCreate(rawArgs, respond) {
     return;
   }
   if (outcome.keep) addNotAdded(Object.assign({}, item, { projectId: outcome.projectId }), outcome.reason || outcome.message, config);
-  if (outcome.auth) markAuthFailed(session);
   respond.error(outcome.code, outcome.message);
 }
 
@@ -965,27 +985,19 @@ async function handleSource(request, respond) {
     respond.error('AUTH_REQUIRED', CONNECT_TEXT);
     return;
   }
-  var projects = null;
-  var failure = null;
-  try {
-    var fetched = await fetchProjects(session, start + LIST_BUDGET_MS);
-    if (fetched.projects) projects = fetched.projects;
-    else if (isAuthStatus(fetched.status)) {
-      markAuthFailed(session);
-      respond.error('AUTH_REQUIRED', TOKEN_REJECTED_TEXT);
-      return;
-    } else failure = 'Vikunja answered with error ' + fetched.status + '.';
-  } catch (error) {
-    failure = networkText(error, config.host);
+  var fetched = await fetchProjects(session, start + LIST_BUDGET_MS);
+  if (!fetched.ok && fetched.failure === 'auth') {
+    respond.error('AUTH_REQUIRED', fetched.text);
+    return;
   }
   // Offline, the last list read still lets Index name a project; the reminder then waits as pending.
-  if (!projects) projects = cachedProjects(config);
+  var projects = fetched.ok ? fetched.value : cachedProjects(config);
   if (!projects) {
-    respond.error('PLUGIN_UNAVAILABLE', failure || unreachableText(config.host));
+    respond.error('PLUGIN_UNAVAILABLE', fetched.text);
     return;
   }
   respond.data({ validUntilMs: Date.now() + 60 * 1000, instances: listInstances(session.config, projects) });
-  if (!failure) await flushPending(bounded(session, Date.now() + SOURCE_FLUSH_MS));
+  if (fetched.ok) await flushPending(bounded(session, Date.now() + SOURCE_FLUSH_MS));
 }
 
 // The same session, with an earlier deadline for everything it still does.
@@ -1002,26 +1014,13 @@ async function buildState(session, options) {
   var error = null;
   var projects = config ? cachedProjects(config) : null;
   if (options.live && config && config.apiBase && token && remaining(session) >= MIN_REQUEST_MS * 2) {
-    try {
-      var user = await fetchUser(session);
-      if (user.status) {
-        if (isAuthStatus(user.status)) { markAuthFailed(session); error = TOKEN_REJECTED_TEXT; }
-        else error = 'Vikunja answered with error ' + user.status + '.';
-        projects = null;
-      } else {
-        var fetched = await fetchProjects(session);
-        if (fetched.projects) projects = fetched.projects;
-        else {
-          if (isAuthStatus(fetched.status)) { markAuthFailed(session); error = TOKEN_REJECTED_TEXT; }
-          else error = 'Vikunja answered with error ' + fetched.status + '.';
-          projects = null;
-        }
-      }
-    } catch (e) {
-      if (e.kind !== 'budget') {
-        error = networkText(e, config.host);
-        projects = null;
-      }
+    var user = await fetchUser(session);
+    var fetched = user.ok ? await fetchProjects(session) : user;
+    if (fetched.ok) projects = fetched.value;
+    // Out of time for the call is not an error: the last list read is shown.
+    else if (fetched.kind !== 'budget') {
+      error = fetched.text;
+      projects = null;
     }
     config = session.config;
   }
@@ -1114,18 +1113,14 @@ async function handleSave(message, start) {
     return reply(session, true, 'Address saved. Found ' + versionText + '.', null, { live: true });
   }
 
-  var trial = { config: config, token: tokenInput, start: start, deadline: start + CALL_LIMIT_MS };
-  var user;
-  try {
-    user = await fetchUser(trial);
-  } catch (error) {
-    return reply(session, false, null, networkText(error, found.host) + ' The token was not saved.');
+  // The token is tried before it is saved, so a rejection isn't remembered against the saved one.
+  var trial = { config: config, token: tokenInput, start: start, deadline: start + CALL_LIMIT_MS, trial: true };
+  var user = await fetchUser(trial);
+  if (!user.ok) {
+    var why = user.failure !== 'auth' ? user.text : 'Vikunja rejected that token. Check it was copied in full, hasn\'t ' +
+      'expired and has projects read_all, tasks create, tasks read_all and other user.';
+    return reply(session, false, null, why + ' The token was not saved.');
   }
-  if (isAuthStatus(user.status)) {
-    return reply(session, false, null, 'Vikunja rejected that token. Check it was copied in full, hasn\'t expired and has ' +
-      'projects read_all, tasks create, tasks read_all and other user. The token was not saved.');
-  }
-  if (user.status) return reply(session, false, null, 'Vikunja answered with error ' + user.status + '. The token was not saved.');
   await saveToken(tokenInput, config.origin);
   config = loadConfig();
   config.authFailed = false;
@@ -1133,7 +1128,7 @@ async function handleSave(message, start) {
   refreshSources(['reminders/configured', 'reminders/list']);
 
   session = await openSession(start);
-  var text = 'Connected to ' + versionText + ' as ' + (user.username || 'your user') + '.';
+  var text = 'Connected to ' + versionText + ' as ' + (user.value.username || 'your user') + '.';
   var retried = await retryNotAdded(session);
   if (retried.added) text += ' Added ' + countText(retried.added, 'reminder that was', 'reminders that were') + ' not added before.';
   var flushed = await flushPending(session);
@@ -1149,27 +1144,21 @@ async function handleTest(start) {
   try {
     info = await fetchInfo(config.apiBase, REQUEST_TIMEOUT_MS);
   } catch (error) {
-    return reply(session, false, null, networkText(error, config.host), { host: config.host });
+    return reply(session, false, null, networkText(error.kind, config.host), { host: config.host });
   }
   if (!info) return reply(session, false, null, 'No Vikunja answered at ' + config.apiBase + '. Save the address again.');
   config.version = info.version;
   saveConfig(config);
   var text = 'Reached Vikunja ' + info.version + ' at ' + config.host + '.';
   if (!session.token) return reply(session, false, text, 'No API token is saved. Paste one and save.');
-  try {
-    var user = await fetchUser(session);
-    if (isAuthStatus(user.status)) { markAuthFailed(session); return reply(session, false, text, TOKEN_REJECTED_TEXT); }
-    if (user.status) return reply(session, false, text, 'Vikunja answered with error ' + user.status + ' for your user.');
-    var fetched = await fetchProjects(session);
-    if (isAuthStatus(fetched.status)) { markAuthFailed(session); return reply(session, false, text, TOKEN_REJECTED_TEXT); }
-    if (!fetched.projects) return reply(session, false, text, 'Vikunja answered with error ' + fetched.status + ' for your projects.');
-    text = 'Connected to Vikunja ' + info.version + ' as ' + (user.username || 'your user') + '. ' +
-      countText(fetched.projects.length, 'project', 'projects') + ' found.';
-    if (!user.defaultProjectId) return reply(session, false, text, 'Set a default project in Vikunja.');
-    return reply(session, true, text, null);
-  } catch (error) {
-    return reply(session, false, text, networkText(error, config.host));
-  }
+  var user = await fetchUser(session);
+  if (!user.ok) return reply(session, false, text, user.failure === 'http' ? 'Vikunja answered with error ' + user.status + ' for your user.' : user.text);
+  var fetched = await fetchProjects(session);
+  if (!fetched.ok) return reply(session, false, text, fetched.failure === 'http' ? 'Vikunja answered with error ' + fetched.status + ' for your projects.' : fetched.text);
+  text = 'Connected to Vikunja ' + info.version + ' as ' + (user.value.username || 'your user') + '. ' +
+    countText(fetched.value.length, 'project', 'projects') + ' found.';
+  if (!user.value.defaultProjectId) return reply(session, false, text, 'Set a default project in Vikunja.');
+  return reply(session, true, text, null);
 }
 
 async function handleConfig(message, start) {
@@ -1199,7 +1188,7 @@ async function handleConfig(message, start) {
     if (!pendingForOrigin(now.config.origin).length) return reply(now, true, 'No reminders are pending.', null);
     var sent = await flushPending(now);
     var left = pendingForOrigin(now.config.origin).length;
-    var error = sent.stopped ? networkText(sent.stopped, now.config.host) : null;
+    var error = sent.stopped ? sent.stopped.text : null;
     var text = sentText(sent) || null;
     if (sent.failed) text = (text ? text + ' ' : '') + countText(sent.failed, 'reminder', 'reminders') + ' could not be added; see "Not added".';
     if (!error && left && !sent.failed) error = 'Ran out of time; ' + countText(left, 'reminder is', 'reminders are') + ' still pending. Press Send now again.';
@@ -1216,7 +1205,7 @@ async function handleConfig(message, start) {
     if (!retrySession.config || !retrySession.token) return reply(retrySession, false, null, 'Connect Vikunja first: enter your address and an API token.');
     var retried = await retryNotAdded(retrySession, target.id);
     if (retried.added) return reply(retrySession, true, 'Added “' + reminderTitleOf(target) + '”.', null);
-    if (retried.stopped) return reply(retrySession, false, null, networkText(retried.stopped, retrySession.config.host));
+    if (retried.stopped) return reply(retrySession, false, null, retried.stopped.text);
     return reply(retrySession, false, null, retried.lastMessage || 'Vikunja did not add it.');
   }
   return reply(null, false, null, 'Unknown settings message.');

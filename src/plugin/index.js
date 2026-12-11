@@ -645,7 +645,8 @@ async function attemptCreate(session, item, hooks) {
       if (!found.ok && found.failure === 'network') return pendingOutcome(found, projectId, false);
       if (found.ok && Array.isArray(found.value)) {
         var exists = found.value.some(function (task) {
-          return task && task.title === args.title && (usedDefault || task.project_id === undefined || task.project_id === projectId);
+          return task && task.title === args.title && sameDue(task.due_date, args.due_iso) &&
+            (usedDefault || task.project_id === undefined || task.project_id === projectId);
         });
         if (exists) return { kind: 'duplicate', projectId: projectId };
       }
@@ -669,6 +670,15 @@ async function attemptCreate(session, item, hooks) {
     console.error(PRODUCT + ' create failed: ' + (error && error.message));
     return pendingOutcome(networkFailure(session, 'unreachable'), projectId, sending);
   }
+}
+
+// Whether a task's due_date is the reminder's due time. Vikunja writes "no due date" as year 1, and may
+// write the same instant with another offset.
+function sameDue(taskDue, dueIso) {
+  var at = typeof taskDue === 'string' ? Date.parse(taskDue) : NaN;
+  var taskHasDue = !isNaN(at) && new Date(at).getUTCFullYear() > 1;
+  if (!dueIso) return !taskHasDue;
+  return taskHasDue && at === Date.parse(dueIso);
 }
 
 function statusFailure(status, data, projectId, usedDefault) {
@@ -754,7 +764,8 @@ async function handleCreate(rawArgs, respond) {
 //
 // The rules for sending them, all in sendEach:
 // - Oldest first: pending reminders by first attempt, not-added reminders in the order they were added.
-// - Never twice. checkDuplicate (look for the task in Vikunja before creating it) turns on once a
+// - Never twice. checkDuplicate (look for a task with the same title and due time, created since the
+//   first attempt, before creating it) turns on once a
 //   create request may have reached Vikunja (see pendingOutcome), and is stored just before each
 //   create request in case the call ends mid-request. Once on it stays on, also when a pending
 //   reminder moves to "not added", except: a not-added reminder from another address is sent without

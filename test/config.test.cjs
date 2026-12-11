@@ -98,6 +98,22 @@ test('a host the user has not allowed yet is named, with where to allow it', asy
   assert.equal(reply.state.permission, 'prompt');
 });
 
+test('a host waiting for approval is named even when the app blocks it with a plain Error', async () => {
+  const env = load({ permissions: { 'Internet/vikunja.example.com': 'prompt' } });
+  env.server.mode = 'pending-approval';
+  const reply = await env.config({ type: 'save', address: 'vikunja.example.com', token: 'tk_good' });
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /isn't allowed to connect to vikunja\.example\.com/);
+  assert.doesNotMatch(reply.error, /Could not reach/);
+});
+
+test('a plain Error with the host granted is still reported as unreachable', async () => {
+  const env = load();
+  env.server.mode = 'pending-approval';
+  const reply = await env.config({ type: 'save', address: 'vikunja.example.com', token: 'tk_good' });
+  assert.match(reply.error, /^Could not reach Vikunja at vikunja\.example\.com\./);
+});
+
 test('a denied host is reported without trying to connect', async () => {
   const env = load({ permissions: { 'Internet/vikunja.example.com': 'denied' } });
   const reply = await env.config({ type: 'save', address: 'vikunja.example.com', token: 'tk_good' });

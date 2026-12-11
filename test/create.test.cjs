@@ -232,3 +232,18 @@ test('an overdue pending reminder is created unchanged', async () => {
   assert.equal(old.body.due_date, '2026-12-11T12:30:00Z');
   assert.deepEqual(old.body.reminders, [{ relative_to: 'due_date', relative_period: 0 }]);
 });
+
+test('without timers, as in the Pebble app on Android, saving the token and creating a task work', async () => {
+  const env = await connected({ noTimers: true });
+  const r = await env.create({ title: 'Call the dentist' });
+  assert.equal(r.ok.text, 'Created Vikunja task “Call the dentist” in Inbox.');
+  assert.equal(env.server.created().length, 1);
+});
+
+test('without timers, a server that is down still leaves the reminder pending', async () => {
+  const env = await connected({ noTimers: true });
+  env.server.mode = 'down';
+  const r = await env.create({ title: 'X', instanceId: '3' });
+  assert.equal(r.ok.text, PENDING_TEXT);
+  assert.equal(env.pending().length, 1);
+});

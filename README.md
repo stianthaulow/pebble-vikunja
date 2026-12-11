@@ -43,8 +43,9 @@ automatically. Nested projects are named "Parent / Child".
 
 ## Pending reminders and the "not added" list
 
-If Vikunja can't be reached or doesn't answer within 8 seconds, the reminder is kept on the phone as a pending
-reminder. The plugin only runs when the Pebble app calls it, so pending reminders are sent the next time you make a
+If Vikunja can't be reached or doesn't answer in time, the reminder is kept on the phone as a pending reminder.
+"In time" is 8 seconds where the Pebble app gives plugins timers. The Android app doesn't, so there only the app's
+own limit on each call applies. The plugin only runs when the Pebble app calls it, so pending reminders are sent the next time you make a
 reminder, the Pebble app reads your lists, or you open the settings page. The settings page shows how many are
 waiting and has a **Send now** button.
 

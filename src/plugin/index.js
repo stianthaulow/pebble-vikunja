@@ -275,6 +275,16 @@ function readBody(text) {
   try { return JSON.parse(text); } catch (e) { return undefined; }
 }
 
+// The Pebble app gives plugins no timers on Android: reading setTimeout throws. Returns null then.
+function timerApi() {
+  try {
+    if (typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
+      return { set: function (fn, ms) { return setTimeout(fn, ms); }, clear: function (id) { clearTimeout(id); } };
+    }
+  } catch (e) {}
+  return null;
+}
+
 // One HTTP request with a timeout. Resolves to { status, data, url }; data is undefined when the body
 // isn't JSON. Rejects with error.kind 'timeout', 'notAllowed' or 'unreachable'.
 async function httpRequest(method, url, options) {
@@ -293,13 +303,15 @@ async function httpRequest(method, url, options) {
   }
   var controller = typeof AbortController === 'function' ? new AbortController() : null;
   if (controller) init.signal = controller.signal;
+  var timers = timerApi();
   var timer = null;
-  var timeout = new Promise(function (resolve, reject) {
-    timer = setTimeout(function () {
+  // Without timers only the app's own limit on the call bounds the request.
+  var timeout = timers ? new Promise(function (resolve, reject) {
+    timer = timers.set(function () {
       reject(netError('timeout'));
       if (controller) { try { controller.abort(); } catch (e) {} }
     }, timeoutMs);
-  });
+  }) : null;
   var work = (async function () {
     var response = await fetch(url, init);
     var text = typeof response.text === 'function' ? await response.text() : '';
@@ -314,15 +326,18 @@ async function httpRequest(method, url, options) {
   })();
   work.catch(function () {});
   try {
-    return await Promise.race([work, timeout]);
+    return await (timeout ? Promise.race([work, timeout]) : work);
   } catch (error) {
     if (error && error.kind) throw error;
     var name = error && error.name;
-    console.error(PRODUCT + ' request failed: ' + name);
+    console.error(PRODUCT + ' request failed: ' + name + ': ' + (error && error.message));
     if (name === 'NotAllowedError') throw netError('notAllowed');
+    // The Pebble app blocks a host that is waiting for approval with a plain Error.
+    var permission = await permissionState(parseAddress(url).host);
+    if (permission === 'prompt' || permission === 'denied') throw netError('notAllowed');
     throw netError('unreachable');
   } finally {
-    clearTimeout(timer);
+    if (timers && timer !== null) timers.clear(timer);
   }
 }
 

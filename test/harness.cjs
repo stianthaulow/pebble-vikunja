@@ -87,6 +87,8 @@ function makeServer(clock, options = {}) {
     };
     server.requests.push(req);
     if (server.mode === 'blocked') throw Object.assign(new Error('not allowed'), { name: 'NotAllowedError' });
+    // What the Pebble app throws for a host still waiting for approval: a plain Error.
+    if (server.mode === 'pending-approval') throw new Error('blocked');
     let special = server.override ? server.override(req) : undefined;
     if (special === undefined) special = server.mode === 'up' ? undefined : server.mode;
     if (special === 'down') throw new TypeError('Network request failed');
@@ -188,12 +190,19 @@ function load(options = {}) {
       refreshSources: (list) => refreshed.push(plain(list)),
     },
   };
+  if (options.noTimers) {
+    // As in the Pebble app on Android: reading either timer throws.
+    for (const name of ['setTimeout', 'clearTimeout']) {
+      delete context[name];
+      Object.defineProperty(context, name, { get() { throw new Error(name + ' is not available to plugins'); } });
+    }
+  }
   vm.createContext(context);
   vm.runInContext(SOURCE, context);
   const env = { clock, server, local, secure, permissions, refreshed, handlers, context, internals: context.module.exports };
 
   // Every call is a fresh session in the app: reload the script over the same storage.
-  env.fresh = () => load({ clock, server, local, secure, permissions, fetch: options.fetch });
+  env.fresh = () => load({ clock, server, local, secure, permissions, fetch: options.fetch, noTimers: options.noTimers });
   env.create = async (args) => {
     const out = {};
     const respond = {
